@@ -1,0 +1,2663 @@
+Penalty Kick Analyser (beta v2) - full source bundle
+Context: exhibition booth. A visitor takes one penalty at a small goal; a single STATIONARY camera records live (no file uploads). The operator clicks the ball once so only that ball is tracked (colour + motion tracker in ball_tracker.py). YOLOv8n-Pose analyses the body. Gradio UI (app.py), OpenCV, CPU only (Windows, i3/8GB target). Files below are in dependency order. Each section header is the file name.
+
+FILE: requirements.txt
+text
+# Penalty Kick Analyser — Beta Prototype Dependencies
+# Target hardware: Windows 11, Intel Core i3-1215U (6C/8T), 8 GB RAM, CPU-only
+#
+# Install CPU-only PyTorch first (saves ~1.5 GB RAM/disk over CUDA builds):
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+# Then install this file:
+#   pip install -r requirements.txt
+
+ultralytics>=8.2.0,<9.0.0
+opencv-python>=4.9.0,<5.0.0
+numpy>=1.26.0,<2.0.0
+gradio>=4.40.0,<6.0.0
+psutil>=5.9.8
+
+# Optional Stage 8 CPU Optimisation (uncomment only when benchmarking OpenVINO):
+# openvino>=2024.2.0
+FILE: config.py
+python
+"""Central configuration for the Single-Player Penalty Kick Analyser beta.
+
+All camera sources, inference settings, calibration defaults, and provisional
+scoring targets are kept configurable here rather than hardcoded across modules.
+"""
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Union
+
+
+@dataclass
+class AnalyserConfig:
+    # Camera source is deliberately unfixed for beta testing:
+    # - int (e.g. 0 or 1): USB webcam, DroidCam virtual camera, or Iriun Webcam
+    # - str (e.g. "http://192.168.1.50:8080/video"): IP Webcam / RTSP stream
+    # - str (path to .mp4/.mov/.avi): Pre-recorded smartphone clip
+    camera_source: Union[int, str] = 0
+
+    # Baseline models confirmed in Part 5 (do not swap without approval)
+    pose_model_path: str = "yolov8n-pose.pt"
+    ball_model_path: str = "yolov8n.pt"
+    ball_class_id: int = 32  # COCO class ID for "sports ball"
+
+    # CPU-friendly inference knobs for Intel Core i3-1215U (8 GB RAM)
+    # Benchmark 640 vs 480 vs 320 using benchmark_openvino.py before locking.
+    pose_imgsz: int = 640
+    ball_imgsz: int = 640
+    device: str = "cpu"
+    frame_stride: int = 1  # Process every Nth frame (1 = every frame)
+
+    # Sequential mode runs ball detection and pose estimation in separate passes
+    # to lower peak RAM on 8 GB systems; set False to run both per frame.
+    sequential_model_passes: bool = True
+
+    # Detection confidence thresholds (only reliable measurements are reported)
+    ball_conf_threshold: float = 0.25
+    keypoint_conf_threshold: float = 0.50
+
+    # Outlier rejection guard for single-frame ball tracking jumps
+    # Maximum plausible displacement as a fraction of frame diagonal per 1/30s
+    max_ball_jump_diag_ratio: float = 0.35
+
+    # Output workspace directory
+    output_dir: Path = field(default_factory=lambda: Path("session_outputs"))
+
+    # Recording codec settings (operator controls start/stop; no fixed duration)
+    record_width: int = 1280
+    record_height: int = 720
+    record_target_fps: float = 30.0
+
+    # PROVISIONAL scoring parameters (Part 9).
+    # These are prototype heuristics — NOT scientifically validated coaching standards.
+    provisional_ideal_torso_deg: float = 15.0
+    provisional_torso_tolerance_deg: float = 25.0
+    provisional_ideal_kicking_knee_min_deg: float = 75.0
+    provisional_knee_tolerance_deg: float = 45.0
+    provisional_ideal_support_knee_deg: float = 155.0
+    provisional_support_knee_tolerance_deg: float = 35.0
+    # Reference speeds used only to normalise ball & foot speeds independently (0-100)
+    provisional_ball_speed_ref_px_s: float = 1200.0
+    provisional_ball_speed_ref_kmh: float = 95.0
+    provisional_foot_speed_ref_px_s: float = 900.0
+
+    def ensure_output_dir(self) -> Path:
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        return self.output_dir
+
+
+# COCO 17-keypoint index map for YOLOv8n-Pose
+COCO_KEYPOINTS = {
+    "nose": 0,
+    "left_eye": 1,
+    "right_eye": 2,
+    "left_ear": 3,
+    "right_ear": 4,
+    "left_shoulder": 5,
+    "right_shoulder": 6,
+    "left_elbow": 7,
+    "right_elbow": 8,
+    "left_wrist": 9,
+    "right_wrist": 10,
+    "left_hip": 11,
+    "right_hip": 12,
+    "left_knee": 13,
+    "right_knee": 14,
+    "left_ankle": 15,
+    "right_ankle": 16,
+}
+
+# Skeleton edges for annotated output overlay
+SKELETON_EDGES = [
+    (5, 6),
+    (5, 11),
+    (6, 12),
+    (11, 12),
+    (5, 7),
+    (7, 9),
+    (6, 8),
+    (8, 10),
+    (11, 13),
+    (13, 15),
+    (12, 14),
+    (14, 16),
+]
+FILE: ball_tracker.py
+python
+"""Click-to-select ball tracker for a STATIONARY camera (CPU-light, no YOLO).
+
+Why this instead of YOLO "sports ball":
+- The operator clicks the ball once on a camera frame. We learn that ball's
+  colour (HSV histogram) and size (radius in pixels) from the click, so ONLY an
+  object that looks like THAT ball is ever treated as the ball.
+- The camera never moves, so a background subtractor (MOG2) tells us what is
+  moving. A kicked ball is "ball-coloured AND moving AND the right size".
+- A small state machine keeps the track on one object:
+    seeking    -> find the ball sitting on the spot (stable for a few frames)
+    stationary -> ball is still; only look right next to where it sat
+    flying     -> ball has left; look for ball-coloured moving blobs near the
+                  predicted position (gate grows when a frame is missed)
+    lost       -> gave up (ball left the frame / hidden too long); stop tracking
+
+Feed it EVERY frame in order (MOG2 needs consecutive frames).
+Start the recording ~1 s before the kick so the background model has settled.
+"""
+
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+import math
+
+import cv2
+import numpy as np
+
+from ball_detector import BallFrameDetection
+
+HIST_BINS = [12, 8, 8]  # H, S, V
+HIST_RANGES = [0, 180, 0, 256, 0, 256]
+
+
+@dataclass
+class BallSeed:
+    """What the operator's click taught us about the ball."""
+
+    hist: np.ndarray  # 3-D HSV histogram, float32, peak = 255
+    radius_px: float
+    point_xy: Tuple[float, float]
+    frame_size: Tuple[int, int]  # (width, height) of the frame it was taken on
+
+
+# ----------------------------------------------------------------------------
+# Seed creation (the click)
+# ----------------------------------------------------------------------------
+def _to_hsv(frame_bgr: np.ndarray) -> np.ndarray:
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    # Hue is meaningless for grey/white pixels; pin it so a white ball is stable.
+    hsv[..., 0][hsv[..., 1] < 40] = 0
+    return hsv
+
+
+_HUE_BIN = (np.arange(256) * HIST_BINS[0] // 180).clip(0, HIST_BINS[0] - 1).astype(np.int32)
+
+
+def _backproject(hsv: np.ndarray, hist: np.ndarray) -> np.ndarray:
+    """How ball-like is each pixel (0-255)? Pure NumPy lookup into the ball histogram.
+
+    (cv2.calcBackProject with a 3-D histogram returned all zeros on some OpenCV
+    builds, so this avoids depending on it.)
+    """
+    idx = (_HUE_BIN[hsv[..., 0]] * HIST_BINS[1] + (hsv[..., 1] >> 5)) * HIST_BINS[2] + (hsv[..., 2] >> 5)
+    lut = np.clip(hist, 0, 255).astype(np.uint8).reshape(-1)
+    return lut[idx]
+
+
+def _smooth_hist(hist: np.ndarray) -> np.ndarray:
+    """Light 3-D smoothing so small lighting shifts still match the ball."""
+    h = hist.astype(np.float32)
+    h = 0.25 * np.roll(h, 1, 0) + 0.5 * h + 0.25 * np.roll(h, -1, 0)  # hue wraps
+    for ax in (1, 2):
+        pad = [(1, 1) if a == ax else (0, 0) for a in range(3)]
+        p = np.pad(h, pad, mode="edge")
+
+        def sl(start: int, ax=ax):
+            return tuple(slice(start, start + h.shape[a]) if a == ax else slice(None) for a in range(3))
+
+        h = 0.25 * p[sl(0)] + 0.5 * p[sl(1)] + 0.25 * p[sl(2)]
+    return np.ascontiguousarray(h, dtype=np.float32)
+
+
+def _radius_from_hough(frame_bgr: np.ndarray, cx: int, cy: int) -> Optional[float]:
+    h, w = frame_bgr.shape[:2]
+    win = 90
+    x0, y0 = max(0, cx - win), max(0, cy - win)
+    x1, y1 = min(w, cx + win), min(h, cy + win)
+    gray = cv2.cvtColor(frame_bgr[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    gray = cv2.medianBlur(gray, 5)
+    circles = cv2.HoughCircles(
+        gray, cv2.HOUGH_GRADIENT, dp=1.2, minDist=10,
+        param1=100, param2=22, minRadius=5, maxRadius=80,
+    )
+    if circles is None:
+        return None
+    best_r, best_d = None, 1e9
+    for x, y, r in circles[0]:
+        d = math.hypot(x + x0 - cx, y + y0 - cy)
+        if d <= r and d < best_d:  # the click must lie inside the circle
+            best_r, best_d = float(r), d
+    return best_r
+
+
+def _radius_from_colour(frame_bgr: np.ndarray, cx: int, cy: int) -> Optional[float]:
+    h, w = frame_bgr.shape[:2]
+    win = 90
+    x0, y0 = max(0, cx - win), max(0, cy - win)
+    x1, y1 = min(w, cx + win), min(h, cy + win)
+    lab = cv2.cvtColor(frame_bgr[y0:y1, x0:x1], cv2.COLOR_BGR2LAB).astype(np.float32)
+    px, py = cx - x0, cy - y0
+    patch = lab[max(0, py - 2): py + 3, max(0, px - 2): px + 3].reshape(-1, 3)
+    seed_col = np.median(patch, axis=0)
+    mask = (np.linalg.norm(lab - seed_col, axis=2) < 22).astype(np.uint8)
+    _, labels = cv2.connectedComponents(mask)
+    lbl = labels[py, px]
+    if lbl == 0:
+        return None
+    area = float(np.count_nonzero(labels == lbl))
+    return math.sqrt(area / math.pi)
+
+
+def create_ball_seed(
+    frame_bgr: np.ndarray,
+    click_xy: Tuple[float, float],
+    radius_override: float = 0.0,
+) -> Tuple[Optional[BallSeed], str]:
+    """Learn the ball's colour + size from one click. Returns (seed, message)."""
+    h, w = frame_bgr.shape[:2]
+    cx, cy = int(round(click_xy[0])), int(round(click_xy[1]))
+    if not (0 <= cx < w and 0 <= cy < h):
+        return None, "That click was outside the image."
+
+    if radius_override and radius_override >= 3:
+        radius, how = float(radius_override), "manual"
+    else:
+        radius, how = _radius_from_hough(frame_bgr, cx, cy), "auto: circle"
+        if radius is None:
+            radius, how = _radius_from_colour(frame_bgr, cx, cy), "auto: colour"
+
+    if radius is None or radius < 3 or radius > 100:
+        return None, (
+            "Couldn't work out the ball size from that click. Click the CENTRE of the ball "
+            "again, or set 'Ball radius override' and click again."
+        )
+
+    hsv = _to_hsv(frame_bgr)
+    mask = np.zeros((h, w), np.uint8)
+    cv2.circle(mask, (cx, cy), max(2, int(radius * 0.85)), 255, -1)
+    hist = cv2.calcHist([hsv], [0, 1, 2], mask, HIST_BINS, HIST_RANGES)
+    if float(hist.sum()) < 20:
+        return None, "Not enough ball pixels under the click. Click closer to the ball's centre."
+    hist = _smooth_hist(hist)
+    cv2.normalize(hist, hist, 0, 255, cv2.NORM_MINMAX)
+
+    seed = BallSeed(hist=hist, radius_px=float(radius), point_xy=(float(cx), float(cy)), frame_size=(w, h))
+    return seed, (
+        f"Ball selected at ({cx}, {cy}), radius about {radius:.0f}px ({how}). "
+        "Check the green circle matches the ball; if not, click again."
+    )
+
+
+# ----------------------------------------------------------------------------
+# Tracking
+# ----------------------------------------------------------------------------
+@dataclass
+class _Cand:
+    cx: float
+    cy: float
+    bbox: Tuple[int, int, int, int]
+    area: float
+    colour: float  # 0..1, how ball-like the colour is
+    motion: float  # 0..1, fraction of the box that is moving
+
+
+class ClickedBallTracker:
+    def __init__(
+        self,
+        seed: BallSeed,
+        frame_width: int,
+        frame_height: int,
+        colour_thresh: int = 35,
+        max_lost_frames: int = 12,
+    ) -> None:
+        scale = frame_width / float(seed.frame_size[0]) if seed.frame_size[0] else 1.0
+        self.seed = seed
+        self.r = max(3.0, seed.radius_px * scale)
+        self.seed_xy = (seed.point_xy[0] * scale, seed.point_xy[1] * scale)
+        self.diag = math.hypot(frame_width, frame_height)
+        self.colour_thresh = colour_thresh
+        self.max_lost = max_lost_frames
+
+        expected = math.pi * self.r * self.r
+        self.expected_area = expected
+        self.min_area = 0.2 * expected
+        self.max_area = 6.0 * expected
+
+        self.mog = cv2.createBackgroundSubtractorMOG2(history=120, varThreshold=32, detectShadows=False)
+        self.k_open = np.ones((3, 3), np.uint8)
+        self.k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        self.k_fg = np.ones((9, 9), np.uint8)
+
+        self.state = "seeking"
+        self._frames = 0
+        self._pending: Optional[_Cand] = None
+        self._stable = 0
+        self.lock_pos: Tuple[float, float] = self.seed_xy
+        self._last_still_t = 0.0
+        # flying state: (t, x, y, vx, vy)
+        self._fly_last: Optional[Tuple[float, float, float, float, float]] = None
+        self._misses = 0
+
+    # ---- candidate extraction -------------------------------------------
+    def _candidates(self, frame_bgr: np.ndarray) -> List[_Cand]:
+        hsv = _to_hsv(frame_bgr)
+        bp = _backproject(hsv, self.seed.hist)
+        bp = cv2.GaussianBlur(bp, (5, 5), 0)
+        _, mask = cv2.threshold(bp, self.colour_thresh, 255, cv2.THRESH_BINARY)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self.k_close)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self.k_open)
+
+        fg = self.mog.apply(frame_bgr)  # always update, every frame
+        fg = cv2.dilate(fg, self.k_fg)
+
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        out: List[_Cand] = []
+        for c in contours:
+            area = float(cv2.contourArea(c))
+            if area < self.min_area or area > self.max_area:
+                continue
+            x, y, w, h = cv2.boundingRect(c)
+            if max(w, h) / float(max(1, min(w, h))) > 4.5:  # blur streaks are long, but not THAT long
+                continue
+            roi_bp = bp[y:y + h, x:x + w]
+            roi_m = mask[y:y + h, x:x + w]
+            colour = float(cv2.mean(roi_bp, mask=roi_m)[0]) / 255.0
+            motion = float(np.count_nonzero(fg[y:y + h, x:x + w])) / float(w * h)
+            out.append(_Cand(x + w / 2.0, y + h / 2.0, (x, y, x + w, y + h), area, colour, motion))
+        out.sort(key=lambda k: abs(math.log(max(k.area, 1.0) / self.expected_area)))
+        return out[:40]
+
+    @staticmethod
+    def _make_det(c: _Cand, frame_index: int, t_sec: float) -> BallFrameDetection:
+        return BallFrameDetection(
+            frame_index=frame_index,
+            timestamp_sec=float(t_sec),
+            bbox_xyxy=tuple(float(v) for v in c.bbox),
+            center_xy=(float(c.cx), float(c.cy)),
+            confidence=float(min(1.0, c.colour)),
+        )
+
+    # ---- state machine ----------------------------------------------------
+    def update(self, frame_bgr: np.ndarray, frame_index: int, t_sec: float) -> Optional[BallFrameDetection]:
+        cands = self._candidates(frame_bgr)
+        self._frames += 1
+        if self.state == "lost":
+            return None
+        if self.state == "seeking":
+            return self._seek(cands, frame_index, t_sec)
+        if self.state == "stationary":
+            det = self._stationary(cands, frame_index, t_sec)
+            if det is not None:
+                return det
+            self.state = "flying"
+            self._misses = 0
+        return self._fly(cands, frame_index, t_sec)
+
+    def _seek(self, cands: List[_Cand], idx: int, t: float) -> Optional[BallFrameDetection]:
+        sx, sy = self.seed_xy
+        best, best_score = None, -1.0
+        for c in cands:
+            d = math.hypot(c.cx - sx, c.cy - sy)
+            score = c.colour / (1.0 + d / (10.0 * self.r))
+            if score > best_score:
+                best, best_score = c, score
+        if best is None:
+            self._pending, self._stable = None, 0
+            return None
+        if self._pending is not None and math.hypot(best.cx - self._pending.cx, best.cy - self._pending.cy) <= 0.6 * self.r:
+            self._stable += 1
+        else:
+            self._stable = 1
+        self._pending = best
+        if self._stable >= 3 or self._frames >= 15:
+            self.state = "stationary"
+            self.lock_pos = (best.cx, best.cy)
+            self._last_still_t = t
+            return self._make_det(best, idx, t)
+        return None
+
+    def _stationary(self, cands: List[_Cand], idx: int, t: float) -> Optional[BallFrameDetection]:
+        lx, ly = self.lock_pos
+        near = [c for c in cands if math.hypot(c.cx - lx, c.cy - ly) <= 1.6 * self.r]
+        if not near:
+            return None
+        best = max(near, key=lambda c: c.colour)
+        self._last_still_t = t
+        return self._make_det(best, idx, t)
+
+    def _fly(self, cands: List[_Cand], idx: int, t: float) -> Optional[BallFrameDetection]:
+        lx0, ly0 = self.lock_pos
+        if self._fly_last is None:
+            ref, gate = (lx0, ly0), 0.25 * self.diag
+        else:
+            lt, lx, ly, vx, vy = self._fly_last
+            dt = max(t - lt, 0.0)
+            ref = (lx + vx * dt, ly + vy * dt)
+            gate = max(5.0 * self.r, 0.7 * math.hypot(vx, vy) * dt) + 3.0 * self.r * self._misses
+
+        best, best_score = None, -1.0
+        for c in cands:
+            if c.motion < 0.25:
+                continue
+            if self._fly_last is None and math.hypot(c.cx - lx0, c.cy - ly0) < 1.2 * self.r:
+                continue  # still sitting on the spot, not flying yet
+            d = math.hypot(c.cx - ref[0], c.cy - ref[1])
+            if d > gate:
+                continue
+            score = 0.5 * c.colour + 0.5 * (1.0 - d / gate)
+            if score > best_score:
+                best, best_score = c, score
+
+        if best is None:
+            self._misses += 1
+            if self._misses > self.max_lost:
+                self.state = "lost"
+            return None
+
+        self._misses = 0
+        if self._fly_last is None:
+            dt = t - self._last_still_t
+            vx = (best.cx - lx0) / dt if dt > 1e-4 else 0.0
+            vy = (best.cy - ly0) / dt if dt > 1e-4 else 0.0
+        else:
+            lt, lx, ly, _, _ = self._fly_last
+            dt = t - lt
+            vx = (best.cx - lx) / dt if dt > 1e-4 else 0.0
+            vy = (best.cy - ly) / dt if dt > 1e-4 else 0.0
+        self._fly_last = (t, best.cx, best.cy, vx, vy)
+        return self._make_det(best, idx, t)
+FILE: ball_detector.py
+python
+"""Stage 2 & Part 7: Football detection and pixel-speed tracking using YOLOv8n.
+
+Preserves the baseline model and COCO class filter:
+- Model: YOLO("yolov8n.pt")
+- Class ID: 32 ("sports ball")
+- Baseline speed concept: displacement_px / dt (using actual elapsed timestamps
+  when available, falling back to frame_delta / fps only when real timestamps
+  are absent).
+"""
+
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+import math
+
+import numpy as np
+from ultralytics import YOLO
+
+
+@dataclass
+class BallFrameDetection:
+    frame_index: int
+    timestamp_sec: float
+    bbox_xyxy: Tuple[float, float, float, float]
+    center_xy: Tuple[float, float]
+    confidence: float
+    displacement_px: Optional[float] = None
+    dt_sec: Optional[float] = None
+    speed_px_s: Optional[float] = None
+    rejected_outlier: bool = False
+
+
+@dataclass
+class BallAnalysisSummary:
+    detections: Dict[int, BallFrameDetection]
+    detected_frames: int
+    total_processed_frames: int
+    peak_speed_px_s: Optional[float]
+    peak_speed_frame: Optional[int]
+    mean_speed_px_s: Optional[float]
+    total_path_length_px: float
+    used_real_timestamps: bool
+
+
+class BallDetector:
+    """Single-football detector & speed tracker built on YOLOv8n (COCO class 32)."""
+
+    def __init__(
+        self,
+        model_path: str = "yolov8n.pt",
+        ball_class_id: int = 32,
+        conf_threshold: float = 0.25,
+        imgsz: int = 640,
+        device: str = "cpu",
+        max_jump_diag_ratio: float = 0.35,
+    ) -> None:
+        self.model = YOLO(model_path)
+        self.ball_class_id = ball_class_id
+        self.conf_threshold = conf_threshold
+        self.imgsz = imgsz
+        self.device = device
+        self.max_jump_diag_ratio = max_jump_diag_ratio
+
+    def detect_frame(
+        self,
+        frame_bgr: np.ndarray,
+        frame_index: int,
+        timestamp_sec: float,
+    ) -> Optional[BallFrameDetection]:
+        """Run YOLOv8n on one frame and return the highest-confidence sports ball."""
+        results = self.model.predict(
+            source=frame_bgr,
+            classes=[self.ball_class_id],
+            conf=self.conf_threshold,
+            imgsz=self.imgsz,
+            device=self.device,
+            verbose=False,
+        )
+        if not results or results[0].boxes is None or len(results[0].boxes) == 0:
+            return None
+
+        boxes = results[0].boxes
+        confs = boxes.conf.cpu().numpy()
+        xyxy = boxes.xyxy.cpu().numpy()
+        best_idx = int(np.argmax(confs))
+
+        x1, y1, x2, y2 = [float(v) for v in xyxy[best_idx]]
+        cx = 0.5 * (x1 + x2)
+        cy = 0.5 * (y1 + y2)
+
+        return BallFrameDetection(
+            frame_index=frame_index,
+            timestamp_sec=float(timestamp_sec),
+            bbox_xyxy=(x1, y1, x2, y2),
+            center_xy=(cx, cy),
+            confidence=float(confs[best_idx]),
+        )
+
+
+def compute_ball_kinematics(
+    raw_detections: List[BallFrameDetection],
+    frame_width: int,
+    frame_height: int,
+    total_processed_frames: int,
+    used_real_timestamps: bool,
+    max_jump_diag_ratio: float = 0.35,
+) -> BallAnalysisSummary:
+    """Compute ball displacement and speed (px/s) across detected frames.
+
+    Preserves the original `np.linalg.norm(ball_center - prev_ball) * fps`
+    relationship while replacing constant `1/fps` with actual elapsed `dt_sec`
+    so skipped frames or CPU stalls do not distort speed.
+    """
+    ordered = sorted(raw_detections, key=lambda d: d.frame_index)
+    frame_diag = math.hypot(float(frame_width), float(frame_height))
+    detections_by_frame: Dict[int, BallFrameDetection] = {}
+
+    valid_speeds: List[Tuple[int, float]] = []
+    total_path_px = 0.0
+    prev: Optional[BallFrameDetection] = None
+
+    for det in ordered:
+        if prev is not None:
+            dt = det.timestamp_sec - prev.timestamp_sec
+            if dt > 1e-4:
+                curr_vec = np.array(det.center_xy, dtype=np.float64)
+                prev_vec = np.array(prev.center_xy, dtype=np.float64)
+                dist_px = float(np.linalg.norm(curr_vec - prev_vec))
+
+                # Scale outlier threshold proportionally to elapsed intervals (1/30s unit)
+                intervals = max(dt / (1.0 / 30.0), 1.0)
+                max_plausible_px = frame_diag * max_jump_diag_ratio * min(intervals, 4.0)
+
+                if dist_px <= max_plausible_px:
+                    speed_px_s = dist_px / dt
+                    det.displacement_px = dist_px
+                    det.dt_sec = dt
+                    det.speed_px_s = speed_px_s
+                    valid_speeds.append((det.frame_index, speed_px_s))
+                    total_path_px += dist_px
+                    prev = det
+                else:
+                    # False-positive jump (e.g. background circular object)
+                    det.displacement_px = dist_px
+                    det.dt_sec = dt
+                    det.rejected_outlier = True
+            else:
+                prev = det
+        else:
+            prev = det
+
+        detections_by_frame[det.frame_index] = det
+
+    peak_speed: Optional[float] = None
+    peak_frame: Optional[int] = None
+    mean_speed: Optional[float] = None
+
+    if valid_speeds:
+        peak_frame, peak_speed = max(valid_speeds, key=lambda item: item[1])
+        mean_speed = float(np.mean([s for _, s in valid_speeds]))
+
+    return BallAnalysisSummary(
+        detections=detections_by_frame,
+        detected_frames=len(ordered),
+        total_processed_frames=total_processed_frames,
+        peak_speed_px_s=peak_speed,
+        peak_speed_frame=peak_frame,
+        mean_speed_px_s=mean_speed,
+        total_path_length_px=total_path_px,
+        used_real_timestamps=used_real_timestamps,
+    )
+FILE: pose_analyser.py
+python
+"""Stage 3 & Part 6: Single-player pose estimation and biomechanics (2D image plane).
+
+Uses the confirmed baseline model: YOLO("yolov8n-pose.pt") (17 COCO keypoints).
+Key safeguards:
+- Only reports joint angles and speeds when contributing keypoints exceed the
+  configured confidence threshold.
+- Calculates left and right knee angles separately via 3-point cosine law.
+- Distinguishes kicking leg vs. supporting leg empirically from ankle motion —
+  never assumes the right leg is the kicking leg.
+- Explicitly represents 2D image-plane measurements (no fabricated 3D claims).
+"""
+
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+import math
+
+import numpy as np
+from ultralytics import YOLO
+
+from config import COCO_KEYPOINTS
+
+
+@dataclass
+class PoseFrameMetrics:
+    frame_index: int
+    timestamp_sec: float
+    keypoints_xy: np.ndarray  # shape (17, 2)
+    keypoints_conf: np.ndarray  # shape (17,)
+    torso_inclination_deg: Optional[float]
+    left_knee_angle_deg: Optional[float]
+    right_knee_angle_deg: Optional[float]
+    left_ankle_speed_px_s: Optional[float] = None
+    right_ankle_speed_px_s: Optional[float] = None
+
+
+@dataclass
+class PoseAnalysisSummary:
+    frames: Dict[int, PoseFrameMetrics]
+    detected_frames: int
+    total_processed_frames: int
+    kicking_leg: Optional[str]  # "left", "right", or None if undetermined
+    supporting_leg: Optional[str]
+    mean_torso_inclination_deg: Optional[float]
+    max_torso_inclination_deg: Optional[float]
+    left_knee_min_deg: Optional[float]
+    left_knee_max_deg: Optional[float]
+    right_knee_min_deg: Optional[float]
+    right_knee_max_deg: Optional[float]
+    kicking_knee_min_deg: Optional[float]
+    kicking_knee_max_deg: Optional[float]
+    supporting_knee_mean_deg: Optional[float]
+    left_ankle_peak_speed_px_s: Optional[float]
+    right_ankle_peak_speed_px_s: Optional[float]
+    kicking_foot_peak_speed_px_s: Optional[float]
+    supporting_foot_total_shift_px: Optional[float]
+    kicking_foot_total_travel_px: Optional[float]
+
+
+def calculate_three_point_angle(
+    a: Tuple[float, float],
+    b: Tuple[float, float],
+    c: Tuple[float, float],
+) -> Optional[float]:
+    """Calculate interior angle ABC (in degrees, 0-180) from three 2D points."""
+    ba = np.array([a[0] - b[0], a[1] - b[1]], dtype=np.float64)
+    bc = np.array([c[0] - b[0], c[1] - b[1]], dtype=np.float64)
+    norm_ba = float(np.linalg.norm(ba))
+    norm_bc = float(np.linalg.norm(bc))
+    if norm_ba < 1e-6 or norm_bc < 1e-6:
+        return None
+    cos_val = float(np.clip(np.dot(ba, bc) / (norm_ba * norm_bc), -1.0, 1.0))
+    return float(math.degrees(math.acos(cos_val)))
+
+
+def calculate_torso_inclination_deg(
+    keypoints_xy: np.ndarray,
+    keypoints_conf: np.ndarray,
+    conf_threshold: float,
+) -> Optional[float]:
+    """Estimate 2D torso lean angle relative to image vertical (degrees).
+
+    Uses the midpoint of visible shoulders and midpoint of visible hips when both
+    sides are confident; falls back to the single visible shoulder-hip side if
+    the camera view occludes one side of the body.
+    """
+    ls, rs = COCO_KEYPOINTS["left_shoulder"], COCO_KEYPOINTS["right_shoulder"]
+    lh, rh = COCO_KEYPOINTS["left_hip"], COCO_KEYPOINTS["right_hip"]
+
+    left_ok = keypoints_conf[ls] >= conf_threshold and keypoints_conf[lh] >= conf_threshold
+    right_ok = keypoints_conf[rs] >= conf_threshold and keypoints_conf[rh] >= conf_threshold
+
+    if left_ok and right_ok:
+        shoulder = 0.5 * (keypoints_xy[ls] + keypoints_xy[rs])
+        hip = 0.5 * (keypoints_xy[lh] + keypoints_xy[rh])
+    elif left_ok:
+        shoulder = keypoints_xy[ls]
+        hip = keypoints_xy[lh]
+    elif right_ok:
+        shoulder = keypoints_xy[rs]
+        hip = keypoints_xy[rh]
+    else:
+        return None
+
+    # In image coordinates +Y points downwards; upward torso vector is (shoulder - hip).
+    dx = float(shoulder[0] - hip[0])
+    dy = float(hip[1] - shoulder[1])  # positive when shoulder is above hip
+    if math.hypot(dx, dy) < 1e-6:
+        return None
+    # Angle between torso vector and vertical up (0, 1)
+    return float(abs(math.degrees(math.atan2(dx, dy))))
+
+
+def _safe_knee_angle(
+    keypoints_xy: np.ndarray,
+    keypoints_conf: np.ndarray,
+    side: str,
+    conf_threshold: float,
+) -> Optional[float]:
+    hip_i = COCO_KEYPOINTS[f"{side}_hip"]
+    knee_i = COCO_KEYPOINTS[f"{side}_knee"]
+    ankle_i = COCO_KEYPOINTS[f"{side}_ankle"]
+    if (
+        keypoints_conf[hip_i] < conf_threshold
+        or keypoints_conf[knee_i] < conf_threshold
+        or keypoints_conf[ankle_i] < conf_threshold
+    ):
+        return None
+    return calculate_three_point_angle(
+        tuple(keypoints_xy[hip_i]),
+        tuple(keypoints_xy[knee_i]),
+        tuple(keypoints_xy[ankle_i]),
+    )
+
+
+class PoseAnalyser:
+    """Single-player YOLOv8n-Pose detector and 2D joint measurement extractor."""
+
+    def __init__(
+        self,
+        model_path: str = "yolov8n-pose.pt",
+        conf_threshold: float = 0.50,
+        imgsz: int = 640,
+        device: str = "cpu",
+    ) -> None:
+        self.model = YOLO(model_path)
+        self.conf_threshold = conf_threshold
+        self.imgsz = imgsz
+        self.device = device
+
+    def detect_frame(
+        self,
+        frame_bgr: np.ndarray,
+        frame_index: int,
+        timestamp_sec: float,
+    ) -> Optional[PoseFrameMetrics]:
+        """Run YOLOv8n-Pose on one frame and extract the primary player's pose."""
+        results = self.model.predict(
+            source=frame_bgr,
+            imgsz=self.imgsz,
+            device=self.device,
+            verbose=False,
+        )
+        if not results or results[0].keypoints is None or len(results[0].keypoints) == 0:
+            return None
+
+        kpts = results[0].keypoints
+        xy_all = kpts.xy.cpu().numpy()  # (N, 17, 2)
+        conf_all = (
+            kpts.conf.cpu().numpy()
+            if kpts.conf is not None
+            else np.ones((len(xy_all), 17), dtype=np.float32)
+        )
+
+        # Single-player prototype: pick the most prominent detected person
+        # (largest bounding box area when available, else highest mean keypoint conf).
+        best_idx = 0
+        if results[0].boxes is not None and len(results[0].boxes) == len(xy_all):
+            boxes_xyxy = results[0].boxes.xyxy.cpu().numpy()
+            areas = (boxes_xyxy[:, 2] - boxes_xyxy[:, 0]) * (boxes_xyxy[:, 3] - boxes_xyxy[:, 1])
+            best_idx = int(np.argmax(areas))
+        else:
+            best_idx = int(np.argmax(np.mean(conf_all, axis=1)))
+
+        xy = xy_all[best_idx]
+        conf = conf_all[best_idx]
+
+        return PoseFrameMetrics(
+            frame_index=frame_index,
+            timestamp_sec=float(timestamp_sec),
+            keypoints_xy=xy,
+            keypoints_conf=conf,
+            torso_inclination_deg=calculate_torso_inclination_deg(xy, conf, self.conf_threshold),
+            left_knee_angle_deg=_safe_knee_angle(xy, conf, "left", self.conf_threshold),
+            right_knee_angle_deg=_safe_knee_angle(xy, conf, "right", self.conf_threshold),
+        )
+
+
+def summarise_pose_sequence(
+    raw_frames: List[PoseFrameMetrics],
+    total_processed_frames: int,
+    conf_threshold: float = 0.50,
+) -> PoseAnalysisSummary:
+    """Compute ankle speeds, distinguish kicking vs. supporting leg, and aggregate angles."""
+    ordered = sorted(raw_frames, key=lambda f: f.frame_index)
+    frames_by_idx: Dict[int, PoseFrameMetrics] = {}
+
+    la_idx = COCO_KEYPOINTS["left_ankle"]
+    ra_idx = COCO_KEYPOINTS["right_ankle"]
+
+    prev_left: Optional[Tuple[float, np.ndarray]] = None
+    prev_right: Optional[Tuple[float, np.ndarray]] = None
+
+    left_speeds: List[float] = []
+    right_speeds: List[float] = []
+    left_travel_px = 0.0
+    right_travel_px = 0.0
+
+    torso_vals: List[float] = []
+    left_knees: List[float] = []
+    right_knees: List[float] = []
+
+    for fm in ordered:
+        if fm.torso_inclination_deg is not None:
+            torso_vals.append(fm.torso_inclination_deg)
+        if fm.left_knee_angle_deg is not None:
+            left_knees.append(fm.left_knee_angle_deg)
+        if fm.right_knee_angle_deg is not None:
+            right_knees.append(fm.right_knee_angle_deg)
+
+        if fm.keypoints_conf[la_idx] >= conf_threshold:
+            curr_l = fm.keypoints_xy[la_idx]
+            if prev_left is not None:
+                dt = fm.timestamp_sec - prev_left[0]
+                if dt > 1e-4:
+                    dist = float(np.linalg.norm(curr_l - prev_left[1]))
+                    spd = dist / dt
+                    fm.left_ankle_speed_px_s = spd
+                    left_speeds.append(spd)
+                    left_travel_px += dist
+            prev_left = (fm.timestamp_sec, curr_l)
+
+        if fm.keypoints_conf[ra_idx] >= conf_threshold:
+            curr_r = fm.keypoints_xy[ra_idx]
+            if prev_right is not None:
+                dt = fm.timestamp_sec - prev_right[0]
+                if dt > 1e-4:
+                    dist = float(np.linalg.norm(curr_r - prev_right[1]))
+                    spd = dist / dt
+                    fm.right_ankle_speed_px_s = spd
+                    right_speeds.append(spd)
+                    right_travel_px += dist
+            prev_right = (fm.timestamp_sec, curr_r)
+
+        frames_by_idx[fm.frame_index] = fm
+
+    left_peak = max(left_speeds) if left_speeds else None
+    right_peak = max(right_speeds) if right_speeds else None
+
+    # Empirical kicking-leg identification (never hardcode right leg):
+    # Compare peak ankle speed (and total travel as tiebreaker) where reliable.
+    kicking_leg: Optional[str] = None
+    supporting_leg: Optional[str] = None
+    if left_peak is not None and right_peak is not None:
+        if abs(left_peak - right_peak) > 1e-3:
+            kicking_leg = "left" if left_peak > right_peak else "right"
+        elif left_travel_px != right_travel_px:
+            kicking_leg = "left" if left_travel_px > right_travel_px else "right"
+    elif left_peak is not None:
+        kicking_leg = "left"
+    elif right_peak is not None:
+        kicking_leg = "right"
+
+    if kicking_leg is not None:
+        supporting_leg = "right" if kicking_leg == "left" else "left"
+
+    kicking_knees = left_knees if kicking_leg == "left" else right_knees if kicking_leg == "right" else []
+    support_knees = left_knees if supporting_leg == "left" else right_knees if supporting_leg == "right" else []
+
+    kicking_foot_peak = (
+        left_peak if kicking_leg == "left" else right_peak if kicking_leg == "right" else None
+    )
+    kicking_travel = (
+        left_travel_px if kicking_leg == "left" else right_travel_px if kicking_leg == "right" else None
+    )
+    support_shift = (
+        left_travel_px if supporting_leg == "left" else right_travel_px if supporting_leg == "right" else None
+    )
+
+    return PoseAnalysisSummary(
+        frames=frames_by_idx,
+        detected_frames=len(ordered),
+        total_processed_frames=total_processed_frames,
+        kicking_leg=kicking_leg,
+        supporting_leg=supporting_leg,
+        mean_torso_inclination_deg=float(np.mean(torso_vals)) if torso_vals else None,
+        max_torso_inclination_deg=float(np.max(torso_vals)) if torso_vals else None,
+        left_knee_min_deg=float(np.min(left_knees)) if left_knees else None,
+        left_knee_max_deg=float(np.max(left_knees)) if left_knees else None,
+        right_knee_min_deg=float(np.min(right_knees)) if right_knees else None,
+        right_knee_max_deg=float(np.max(right_knees)) if right_knees else None,
+        kicking_knee_min_deg=float(np.min(kicking_knees)) if kicking_knees else None,
+        kicking_knee_max_deg=float(np.max(kicking_knees)) if kicking_knees else None,
+        supporting_knee_mean_deg=float(np.mean(support_knees)) if support_knees else None,
+        left_ankle_peak_speed_px_s=left_peak,
+        right_ankle_peak_speed_px_s=right_peak,
+        kicking_foot_peak_speed_px_s=kicking_foot_peak,
+        supporting_foot_total_shift_px=support_shift,
+        kicking_foot_total_travel_px=kicking_travel,
+    )
+FILE: calibration.py
+python
+"""Stage 5: Known-length pixel-to-metre physical speed calibration.
+
+Implements Part 8 strictly:
+- Reference length is NEVER hardcoded; operator supplies two pixel coordinates
+  and the known physical length in metres.
+- Formula:
+    pixel_to_metre = known_length_m / reference_length_px
+    speed_m_s = speed_px_s * pixel_to_metre
+    speed_km_h = speed_m_s * 3.6
+- When calibration is absent or invalid, physical speeds return None so callers
+  display px/s honestly without fabricating km/h values.
+"""
+
+from dataclasses import dataclass
+from typing import Optional, Tuple
+import math
+
+
+PERSPECTIVE_LIMITATION_NOTE = (
+    "Calibration limitation: A single pixel-to-metre ratio assumes the football "
+    "travels close to the same depth plane as the reference object. Significant "
+    "perspective change along the kick trajectory will reduce physical speed accuracy."
+)
+
+
+@dataclass
+class CalibrationData:
+    point_a: Tuple[float, float]
+    point_b: Tuple[float, float]
+    known_length_m: float
+    reference_label: str = "User reference object"
+
+    @property
+    def reference_length_px(self) -> float:
+        dx = self.point_b[0] - self.point_a[0]
+        dy = self.point_b[1] - self.point_a[1]
+        return float(math.hypot(dx, dy))
+
+    @property
+    def is_valid(self) -> bool:
+        return self.known_length_m > 0.0 and self.reference_length_px > 1.0
+
+    @property
+    def pixel_to_metre_ratio(self) -> Optional[float]:
+        if not self.is_valid:
+            return None
+        return self.known_length_m / self.reference_length_px
+
+    def px_per_sec_to_m_per_sec(self, speed_px_s: Optional[float]) -> Optional[float]:
+        if speed_px_s is None or not self.is_valid:
+            return None
+        ratio = self.pixel_to_metre_ratio
+        if ratio is None:
+            return None
+        return float(speed_px_s * ratio)
+
+    def px_per_sec_to_km_per_h(self, speed_px_s: Optional[float]) -> Optional[float]:
+        m_s = self.px_per_sec_to_m_per_sec(speed_px_s)
+        if m_s is None:
+            return None
+        return float(m_s * 3.6)
+
+    def to_summary_dict(self) -> dict:
+        return {
+            "is_valid": self.is_valid,
+            "reference_label": self.reference_label,
+            "known_length_m": round(self.known_length_m, 4),
+            "reference_length_px": round(self.reference_length_px, 2),
+            "pixel_to_metre_ratio": (
+                round(self.pixel_to_metre_ratio, 6)
+                if self.pixel_to_metre_ratio is not None
+                else None
+            ),
+            "limitation_note": PERSPECTIVE_LIMITATION_NOTE,
+        }
+
+
+def build_calibration_from_points(
+    point_a: Tuple[float, float],
+    point_b: Tuple[float, float],
+    known_length_m: float,
+    reference_label: str = "User reference object",
+) -> Optional[CalibrationData]:
+    """Validate operator inputs and construct CalibrationData, or None if invalid."""
+    if known_length_m is None or known_length_m <= 0:
+        return None
+    cal = CalibrationData(
+        point_a=(float(point_a[0]), float(point_a[1])),
+        point_b=(float(point_b[0]), float(point_b[1])),
+        known_length_m=float(known_length_m),
+        reference_label=reference_label.strip() or "User reference object",
+    )
+    return cal if cal.is_valid else None
+FILE: scoring.py
+python
+"""Stage 6 & Part 9: Provisional Prototype Performance Index scoring.
+
+Preserves the confirmed baseline architecture:
+    overall = int((form_score + technique_score + power_score) / 3)
+
+Important methodological disclosures (Part 9 & Part 13):
+1. All target angles and reference speed ceilings are PROVISIONAL prototype
+   assumptions — they are NOT scientifically validated coaching standards.
+2. Ball speed and foot speed are distinct physical quantities. They are
+   normalised independently into 0-100 sub-indices before computing Power so
+   incompatible units or scales are never mixed blindly.
+3. If underlying computer-vision detections are missing, the affected score
+   returns None instead of inventing a fabricated number.
+"""
+
+from dataclasses import dataclass, field
+from typing import List, Optional
+
+from ball_detector import BallAnalysisSummary
+from calibration import CalibrationData
+from config import AnalyserConfig
+from pose_analyser import PoseAnalysisSummary
+
+
+PROVISIONAL_DISCLAIMER = (
+    "Prototype Performance Index: Calculated from 2D single-camera keypoints and "
+    "provisional heuristic targets. Thresholds are for school exhibition "
+    "demonstration only and are not scientifically validated coaching standards."
+)
+
+
+@dataclass
+class PerformanceScorecard:
+    form_score: Optional[int]
+    technique_score: Optional[int]
+    power_score: Optional[int]
+    overall_score: Optional[int]
+    ball_power_subindex: Optional[float]
+    foot_power_subindex: Optional[float]
+    power_used_calibrated_kmh: bool
+    notes: List[str] = field(default_factory=list)
+    disclaimer: str = PROVISIONAL_DISCLAIMER
+
+
+def _clamp_score(value: float) -> int:
+    return int(round(max(0.0, min(100.0, value))))
+
+
+def _proximity_score(measured: float, target: float, tolerance: float) -> float:
+    """Linear decay from 100 at target down to 0 at |measured - target| >= tolerance."""
+    if tolerance <= 0:
+        return 0.0
+    error = abs(measured - target)
+    return max(0.0, 100.0 * (1.0 - error / tolerance))
+
+
+def compute_performance_scorecard(
+    pose_summary: PoseAnalysisSummary,
+    ball_summary: BallAnalysisSummary,
+    config: AnalyserConfig,
+    calibration: Optional[CalibrationData] = None,
+) -> PerformanceScorecard:
+    """Calculate Form, Technique, Power, and Overall Prototype Performance Index."""
+    notes: List[str] = []
+
+    # ------------------------------------------------------------------
+    # 1. FORM SCORE: Torso posture & supporting-leg balance
+    # ------------------------------------------------------------------
+    form_components: List[float] = []
+    if pose_summary.mean_torso_inclination_deg is not None:
+        torso_sub = _proximity_score(
+            pose_summary.mean_torso_inclination_deg,
+            config.provisional_ideal_torso_deg,
+            config.provisional_torso_tolerance_deg,
+        )
+        form_components.append(torso_sub)
+    else:
+        notes.append("Form: Torso inclination unavailable (shoulders/hips below confidence threshold).")
+
+    if pose_summary.supporting_knee_mean_deg is not None:
+        support_sub = _proximity_score(
+            pose_summary.supporting_knee_mean_deg,
+            config.provisional_ideal_support_knee_deg,
+            config.provisional_support_knee_tolerance_deg,
+        )
+        form_components.append(support_sub)
+    else:
+        notes.append("Form: Supporting-leg knee angle unavailable.")
+
+    form_score = _clamp_score(sum(form_components) / len(form_components)) if form_components else None
+
+    # ------------------------------------------------------------------
+    # 2. TECHNIQUE SCORE: Kicking-leg knee flexion & range of motion
+    # ------------------------------------------------------------------
+    technique_components: List[float] = []
+    if pose_summary.kicking_knee_min_deg is not None:
+        flex_sub = _proximity_score(
+            pose_summary.kicking_knee_min_deg,
+            config.provisional_ideal_kicking_knee_min_deg,
+            config.provisional_knee_tolerance_deg,
+        )
+        technique_components.append(flex_sub)
+        if pose_summary.kicking_knee_max_deg is not None:
+            rom_deg = max(0.0, pose_summary.kicking_knee_max_deg - pose_summary.kicking_knee_min_deg)
+            # Provisional: 70 deg+ knee swing range reaches 100
+            rom_sub = min(100.0, (rom_deg / 70.0) * 100.0)
+            technique_components.append(rom_sub)
+    else:
+        notes.append("Technique: Kicking-leg knee landmarks unavailable.")
+
+    technique_score = (
+        _clamp_score(sum(technique_components) / len(technique_components))
+        if technique_components
+        else None
+    )
+
+    # ------------------------------------------------------------------
+    # 3. POWER SCORE: Independently normalised ball speed & kicking-foot speed
+    #    (Never mix raw px/s of ball and foot directly without normalisation)
+    # ------------------------------------------------------------------
+    ball_sub: Optional[float] = None
+    foot_sub: Optional[float] = None
+    used_calibrated_kmh = False
+
+    if ball_summary.peak_speed_px_s is not None:
+        if calibration is not None and calibration.is_valid:
+            peak_kmh = calibration.px_per_sec_to_km_per_h(ball_summary.peak_speed_px_s)
+            if peak_kmh is not None:
+                ball_sub = min(100.0, (peak_kmh / config.provisional_ball_speed_ref_kmh) * 100.0)
+                used_calibrated_kmh = True
+        if ball_sub is None:
+            ball_sub = min(
+                100.0,
+                (ball_summary.peak_speed_px_s / config.provisional_ball_speed_ref_px_s) * 100.0,
+            )
+            notes.append("Power: Ball sub-index normalised from uncalibrated px/s (calibrate for km/h).")
+    else:
+        notes.append("Power: No reliable football speed detected.")
+
+    if pose_summary.kicking_foot_peak_speed_px_s is not None:
+        foot_sub = min(
+            100.0,
+            (pose_summary.kicking_foot_peak_speed_px_s / config.provisional_foot_speed_ref_px_s) * 100.0,
+        )
+    else:
+        notes.append("Power: Kicking ankle speed unavailable.")
+
+    if ball_sub is not None and foot_sub is not None:
+        # Weighted combination of two unit-free 0-100 sub-indices (65% ball, 35% kicking foot)
+        power_score: Optional[int] = _clamp_score(0.65 * ball_sub + 0.35 * foot_sub)
+    elif ball_sub is not None:
+        power_score = _clamp_score(ball_sub)
+    elif foot_sub is not None:
+        power_score = _clamp_score(foot_sub)
+    else:
+        power_score = None
+
+    # ------------------------------------------------------------------
+    # 4. COMBINED OVERALL SCORE (preserves exact baseline formula)
+    # ------------------------------------------------------------------
+    if form_score is not None and technique_score is not None and power_score is not None:
+        overall_score: Optional[int] = int((form_score + technique_score + power_score) / 3)
+    else:
+        overall_score = None
+        notes.append(
+            "Overall score omitted because one or more component scores lacked reliable CV detections."
+        )
+
+    return PerformanceScorecard(
+        form_score=form_score,
+        technique_score=technique_score,
+        power_score=power_score,
+        overall_score=overall_score,
+        ball_power_subindex=round(ball_sub, 1) if ball_sub is not None else None,
+        foot_power_subindex=round(foot_sub, 1) if foot_sub is not None else None,
+        power_used_calibrated_kmh=used_calibrated_kmh,
+        notes=notes,
+    )
+FILE: camera_capture.py
+python
+"""Stage 1: Configurable single-camera input and operator-controlled recording.
+
+Design principles (Parts 2, 3, 10):
+- Camera source is configurable (webcam index, DroidCam/Iriun virtual camera,
+  IP Webcam HTTP/RTSP URL, or pre-recorded video file).
+- No hardcoded camera position, angle, height, or distance.
+- Recording start/stop is controlled strictly by the operator (no fixed duration).
+- Recording is decoupled from YOLO inference so CPU load never drops frames.
+- Per-frame monotonic timestamps are saved to a sidecar JSON file so downstream
+  speed calculations use true elapsed dt instead of assuming constant FPS.
+"""
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Optional, Union
+import json
+import threading
+import time
+
+import cv2
+
+
+@dataclass
+class RecordingResult:
+    video_path: Path
+    timestamps_path: Path
+    frame_count: int
+    duration_sec: float
+    measured_fps: float
+    width: int
+    height: int
+
+
+def parse_camera_source(raw_source: str) -> Union[int, str]:
+    """Convert numeric string ('0', '1') to int index; keep URLs/paths as str."""
+    cleaned = str(raw_source).strip()
+    if cleaned.isdigit():
+        return int(cleaned)
+    return cleaned
+
+
+def open_capture(source: Union[int, str]) -> cv2.VideoCapture:
+    """Open an OpenCV VideoCapture cleanly on Windows 11 or Linux."""
+    if isinstance(source, int):
+        # On Windows, CAP_DSHOW avoids slow MSMF startup on USB/DroidCam webcams
+        cap = cv2.VideoCapture(source, cv2.CAP_DSHOW)
+        if not cap.isOpened():
+            cap = cv2.VideoCapture(source)
+        return cap
+    return cv2.VideoCapture(source)
+
+
+def test_camera_source(source: Union[int, str]) -> dict:
+    """Quick connectivity check returning actual resolution and one preview frame."""
+    cap = open_capture(source)
+    if not cap.isOpened():
+        cap.release()
+        return {"ok": False, "error": f"Camera failed to open (source: {source})"}
+    frame = None
+    for _ in range(20):  # some webcams need a few frames to wake up
+        ok, frame = cap.read()
+        if ok and frame is not None:
+            break
+        time.sleep(0.05)
+    reported_fps = cap.get(cv2.CAP_PROP_FPS)
+    cap.release()
+    if frame is None:
+        return {"ok": False, "error": "Camera failed to open (connected, but no image came through)"}
+    h, w = frame.shape[:2]
+    return {
+        "ok": True,
+        "width": w,
+        "height": h,
+        "reported_fps": float(reported_fps) if reported_fps else 0.0,
+        "preview_frame_rgb": cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
+    }
+
+
+class OperatorVideoRecorder:
+    """Thread-safe operator-controlled single-kick recorder with real timestamps."""
+
+    def __init__(
+        self,
+        output_dir: Path,
+        target_fps: float = 30.0,
+        width: int = 0,
+        height: int = 0,
+    ) -> None:
+        self.output_dir = Path(output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.target_fps = target_fps
+        self.width = int(width)
+        self.height = int(height)
+
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self._latest_frame_rgb = None
+        self._result: Optional[RecordingResult] = None
+        self._error: Optional[str] = None
+        self._is_recording = False
+
+    @property
+    def is_recording(self) -> bool:
+        return self._is_recording
+
+    def get_latest_preview_rgb(self):
+        with self._lock:
+            return None if self._latest_frame_rgb is None else self._latest_frame_rgb.copy()
+
+    def start(self, source: Union[int, str], session_prefix: str = "penalty") -> None:
+        if self._is_recording:
+            raise RuntimeError("Recording is already active.")
+
+        # Open the camera HERE (not in the thread) so a failure is reported
+        # immediately instead of the UI claiming "recording" with a dead camera.
+        cap = open_capture(source)
+        if not cap.isOpened():
+            cap.release()
+            raise RuntimeError("Camera failed to open")
+        if self.width > 0 and self.height > 0:
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+        if self.target_fps > 0:
+            cap.set(cv2.CAP_PROP_FPS, self.target_fps)
+        got_frame = False
+        for _ in range(20):
+            ok, frame = cap.read()
+            if ok and frame is not None:
+                got_frame = True
+                break
+            time.sleep(0.05)
+        if not got_frame:
+            cap.release()
+            raise RuntimeError("Camera failed to open (connected, but no image came through)")
+
+        self._stop_event.clear()
+        self._result = None
+        self._error = None
+        timestamp_tag = time.strftime("%Y%m%d_%H%M%S")
+        video_path = self.output_dir / f"{session_prefix}_{timestamp_tag}.mp4"
+        timestamps_path = self.output_dir / f"{session_prefix}_{timestamp_tag}_timestamps.json"
+
+        self._is_recording = True
+        self._thread = threading.Thread(
+            target=self._record_loop,
+            args=(cap, video_path, timestamps_path),
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> RecordingResult:
+        if not self._is_recording and self._result is not None:
+            return self._result
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=10.0)
+        self._is_recording = False
+        if self._error:
+            raise RuntimeError(self._error)
+        if self._result is None:
+            raise RuntimeError("Recording stopped without capturing any frames.")
+        return self._result
+
+    def _record_loop(
+        self,
+        cap: cv2.VideoCapture,
+        video_path: Path,
+        timestamps_path: Path,
+    ) -> None:
+        writer = None
+        timestamps: List[float] = []
+        t0: Optional[float] = None
+        width, height = 0, 0
+
+        try:
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            reported_fps = cap.get(cv2.CAP_PROP_FPS)
+            writer_fps = reported_fps if reported_fps and 5.0 <= reported_fps <= 120.0 else self.target_fps
+
+            while not self._stop_event.is_set():
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    time.sleep(0.005)
+                    continue
+
+                now = time.perf_counter()
+                if t0 is None:
+                    t0 = now
+                    height, width = frame.shape[:2]
+                    writer = cv2.VideoWriter(str(video_path), fourcc, writer_fps, (width, height))
+                    if not writer.isOpened():
+                        self._error = f"Failed to initialise VideoWriter at {video_path}"
+                        break
+
+                writer.write(frame)
+                timestamps.append(round(now - t0, 6))
+
+                with self._lock:
+                    self._latest_frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+            if timestamps and writer is not None:
+                duration = max(timestamps[-1], 1e-6)
+                measured_fps = len(timestamps) / duration if len(timestamps) > 1 else writer_fps
+                with open(timestamps_path, "w", encoding="utf-8") as fh:
+                    json.dump(
+                        {
+                            "frame_timestamps_sec": timestamps,
+                            "measured_fps": measured_fps,
+                            "width": width,
+                            "height": height,
+                        },
+                        fh,
+                        indent=2,
+                    )
+                self._result = RecordingResult(
+                    video_path=video_path,
+                    timestamps_path=timestamps_path,
+                    frame_count=len(timestamps),
+                    duration_sec=duration,
+                    measured_fps=measured_fps,
+                    width=width,
+                    height=height,
+                )
+            elif not self._error:
+                self._error = "No frames were captured before stop was requested."
+        finally:
+            if writer is not None:
+                writer.release()
+            cap.release()
+            self._is_recording = False
+
+
+def load_frame_timestamps(timestamps_path: Optional[Path]) -> Optional[List[float]]:
+    """Load real per-frame timestamps if a sidecar JSON exists."""
+    if timestamps_path is None or not Path(timestamps_path).exists():
+        return None
+    with open(timestamps_path, "r", encoding="utf-8") as fh:
+        payload = json.load(fh)
+    ts = payload.get("frame_timestamps_sec")
+    return [float(x) for x in ts] if isinstance(ts, list) else None
+FILE: video_processor.py
+python
+"""Stage 4 & 7: End-to-end single-attempt video processor and annotated renderer.
+
+Hardware design for Intel Core i3-1215U (8 GB RAM, CPU-only):
+- Analysis runs on the recorded single-kick clip AFTER recording stops, ensuring
+  video recording never drops frames due to YOLO CPU latency.
+- By default (`sequential_model_passes=True`), YOLOv8n ball detection runs in
+  Pass 1 and is freed from memory before YOLOv8n-Pose runs in Pass 2, lowering
+  peak RAM on 8 GB Windows 11 machines.
+"""
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+import gc
+import time
+
+import cv2
+import numpy as np
+
+from ball_detector import BallAnalysisSummary, BallFrameDetection, compute_ball_kinematics
+from ball_tracker import BallSeed, ClickedBallTracker
+from calibration import CalibrationData, PERSPECTIVE_LIMITATION_NOTE
+from camera_capture import load_frame_timestamps
+from config import AnalyserConfig, COCO_KEYPOINTS, SKELETON_EDGES
+from pose_analyser import PoseAnalysisSummary, PoseAnalyser, PoseFrameMetrics, summarise_pose_sequence
+from scoring import PerformanceScorecard, compute_performance_scorecard
+
+
+@dataclass
+class PenaltyAnalysisReport:
+    input_video_path: Path
+    annotated_video_path: Path
+    frame_width: int
+    frame_height: int
+    total_video_frames: int
+    processed_frames: int
+    video_fps: float
+    processing_time_sec: float
+    ball_summary: BallAnalysisSummary
+    pose_summary: PoseAnalysisSummary
+    calibration: Optional[CalibrationData]
+    scorecard: PerformanceScorecard
+
+    def to_display_dict(self) -> Dict[str, object]:
+        cal = self.calibration if (self.calibration and self.calibration.is_valid) else None
+        peak_px_s = self.ball_summary.peak_speed_px_s
+        peak_m_s = cal.px_per_sec_to_m_per_sec(peak_px_s) if cal else None
+        peak_km_h = cal.px_per_sec_to_km_per_h(peak_px_s) if cal else None
+
+        return {
+            "scorecard": {
+                "overall_prototype_index": self.scorecard.overall_score,
+                "form_score": self.scorecard.form_score,
+                "technique_score": self.scorecard.technique_score,
+                "power_score": self.scorecard.power_score,
+                "disclaimer": self.scorecard.disclaimer,
+                "notes": self.scorecard.notes,
+            },
+            "ball_metrics": {
+                "detected_frames": self.ball_summary.detected_frames,
+                "processed_frames": self.ball_summary.total_processed_frames,
+                "peak_speed_px_s": round(peak_px_s, 1) if peak_px_s is not None else None,
+                "peak_speed_m_s": round(peak_m_s, 2) if peak_m_s is not None else None,
+                "peak_speed_km_h": round(peak_km_h, 1) if peak_km_h is not None else None,
+                "mean_speed_px_s": (
+                    round(self.ball_summary.mean_speed_px_s, 1)
+                    if self.ball_summary.mean_speed_px_s is not None
+                    else None
+                ),
+                "total_path_length_px": round(self.ball_summary.total_path_length_px, 1),
+                "used_real_timestamps": self.ball_summary.used_real_timestamps,
+            },
+            "pose_metrics_2d": {
+                "detected_frames": self.pose_summary.detected_frames,
+                "kicking_leg": self.pose_summary.kicking_leg,
+                "supporting_leg": self.pose_summary.supporting_leg,
+                "mean_torso_inclination_deg": (
+                    round(self.pose_summary.mean_torso_inclination_deg, 1)
+                    if self.pose_summary.mean_torso_inclination_deg is not None
+                    else None
+                ),
+                "left_knee_min_deg": (
+                    round(self.pose_summary.left_knee_min_deg, 1)
+                    if self.pose_summary.left_knee_min_deg is not None
+                    else None
+                ),
+                "left_knee_max_deg": (
+                    round(self.pose_summary.left_knee_max_deg, 1)
+                    if self.pose_summary.left_knee_max_deg is not None
+                    else None
+                ),
+                "right_knee_min_deg": (
+                    round(self.pose_summary.right_knee_min_deg, 1)
+                    if self.pose_summary.right_knee_min_deg is not None
+                    else None
+                ),
+                "right_knee_max_deg": (
+                    round(self.pose_summary.right_knee_max_deg, 1)
+                    if self.pose_summary.right_knee_max_deg is not None
+                    else None
+                ),
+                "supporting_knee_mean_deg": (
+                    round(self.pose_summary.supporting_knee_mean_deg, 1)
+                    if self.pose_summary.supporting_knee_mean_deg is not None
+                    else None
+                ),
+                "kicking_foot_peak_speed_px_s": (
+                    round(self.pose_summary.kicking_foot_peak_speed_px_s, 1)
+                    if self.pose_summary.kicking_foot_peak_speed_px_s is not None
+                    else None
+                ),
+                "supporting_foot_shift_px": (
+                    round(self.pose_summary.supporting_foot_total_shift_px, 1)
+                    if self.pose_summary.supporting_foot_total_shift_px is not None
+                    else None
+                ),
+            },
+            "calibration": (
+                cal.to_summary_dict()
+                if cal
+                else {
+                    "is_valid": False,
+                    "status": "Uncalibrated — displaying px/s only",
+                    "limitation_note": PERSPECTIVE_LIMITATION_NOTE,
+                }
+            ),
+            "processing_time_sec": round(self.processing_time_sec, 2),
+        }
+
+
+def _iter_video_frames(
+    video_path: Path,
+    timestamps_sec: Optional[List[float]],
+    frame_stride: int,
+):
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open video file: {video_path}")
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    fps = float(fps) if fps and 1.0 <= fps <= 240.0 else 30.0
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    idx = 0
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            if idx % max(1, frame_stride) == 0:
+                if timestamps_sec and idx < len(timestamps_sec):
+                    t_sec = timestamps_sec[idx]
+                else:
+                    t_sec = idx / fps
+                yield idx, t_sec, frame, width, height, fps
+            idx += 1
+    finally:
+        cap.release()
+
+
+def _draw_annotations(
+    frame: np.ndarray,
+    pose_frame: Optional[PoseFrameMetrics],
+    ball_frame: Optional[BallFrameDetection],
+    ball_trail: List[Tuple[int, int]],
+    kicking_leg: Optional[str],
+    conf_threshold: float,
+    calibration: Optional[CalibrationData],
+) -> np.ndarray:
+    canvas = frame.copy()
+
+    # 1. Draw ball trajectory trail & current bounding box
+    for i in range(1, len(ball_trail)):
+        cv2.line(canvas, ball_trail[i - 1], ball_trail[i], (16, 185, 129), 2, cv2.LINE_AA)
+
+    if ball_frame is not None and not ball_frame.rejected_outlier:
+        x1, y1, x2, y2 = [int(round(v)) for v in ball_frame.bbox_xyxy]
+        cx, cy = int(round(ball_frame.center_xy[0])), int(round(ball_frame.center_xy[1]))
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), (16, 185, 129), 2)
+        cv2.circle(canvas, (cx, cy), 4, (16, 185, 129), -1)
+
+        label = f"Ball {ball_frame.confidence:.2f}"
+        if ball_frame.speed_px_s is not None:
+            if calibration and calibration.is_valid:
+                kmh = calibration.px_per_sec_to_km_per_h(ball_frame.speed_px_s)
+                label = f"{kmh:.1f} km/h ({ball_frame.speed_px_s:.0f} px/s)"
+            else:
+                label = f"{ball_frame.speed_px_s:.0f} px/s"
+        cv2.putText(
+            canvas,
+            label,
+            (x1, max(20, y1 - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (16, 185, 129),
+            2,
+            cv2.LINE_AA,
+        )
+
+    # 2. Draw pose skeleton, highlighting kicking vs. supporting leg
+    if pose_frame is not None:
+        xy = pose_frame.keypoints_xy
+        conf = pose_frame.keypoints_conf
+
+        kicking_edges = {(11, 13), (13, 15)} if kicking_leg == "left" else {(12, 14), (14, 16)} if kicking_leg == "right" else set()
+        support_edges = {(12, 14), (14, 16)} if kicking_leg == "left" else {(11, 13), (13, 15)} if kicking_leg == "right" else set()
+
+        for a, b in SKELETON_EDGES:
+            if conf[a] >= conf_threshold and conf[b] >= conf_threshold:
+                pt_a = (int(round(xy[a][0])), int(round(xy[a][1])))
+                pt_b = (int(round(xy[b][0])), int(round(xy[b][1])))
+                if (a, b) in kicking_edges:
+                    color = (0, 140, 255)  # Orange-amber in BGR for kicking leg
+                    thickness = 3
+                elif (a, b) in support_edges:
+                    color = (235, 99, 37)  # Cobalt blue in BGR for supporting leg
+                    thickness = 3
+                else:
+                    color = (240, 240, 240)
+                    thickness = 2
+                cv2.line(canvas, pt_a, pt_b, color, thickness, cv2.LINE_AA)
+
+        for idx in range(5, 17):
+            if conf[idx] >= conf_threshold:
+                pt = (int(round(xy[idx][0])), int(round(xy[idx][1])))
+                cv2.circle(canvas, pt, 4, (255, 255, 255), -1)
+
+        # Annotate knee angles directly near detected knees
+        for side, angle_val in [
+            ("left", pose_frame.left_knee_angle_deg),
+            ("right", pose_frame.right_knee_angle_deg),
+        ]:
+            if angle_val is not None:
+                k_idx = COCO_KEYPOINTS[f"{side}_knee"]
+                kx, ky = int(round(xy[k_idx][0])), int(round(xy[k_idx][1]))
+                cv2.putText(
+                    canvas,
+                    f"{side[0].upper()}K:{angle_val:.0f}deg",
+                    (kx + 8, ky),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5,
+                    (255, 255, 255),
+                    1,
+                    cv2.LINE_AA,
+                )
+
+    # 3. Compact top-left telemetry strip
+    overlay = canvas.copy()
+    cv2.rectangle(overlay, (12, 12), (350, 96), (15, 23, 42), -1)
+    cv2.addWeighted(overlay, 0.72, canvas, 0.28, 0, canvas)
+
+    torso_txt = (
+        f"{pose_frame.torso_inclination_deg:.1f} deg"
+        if (pose_frame and pose_frame.torso_inclination_deg is not None)
+        else "N/A"
+    )
+    ball_txt = "No ball"
+    if ball_frame and ball_frame.speed_px_s is not None:
+        if calibration and calibration.is_valid:
+            kmh = calibration.px_per_sec_to_km_per_h(ball_frame.speed_px_s)
+            ball_txt = f"{kmh:.1f} km/h ({ball_frame.speed_px_s:.0f} px/s)"
+        else:
+            ball_txt = f"{ball_frame.speed_px_s:.0f} px/s (uncalibrated)"
+
+    cv2.putText(canvas, f"Ball: {ball_txt}", (22, 38), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1, cv2.LINE_AA)
+    cv2.putText(canvas, f"Torso lean (2D): {torso_txt}", (22, 62), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (226, 232, 240), 1, cv2.LINE_AA)
+    leg_txt = f"Kick: {kicking_leg.upper()}" if kicking_leg else "Kick leg: pending"
+    cv2.putText(canvas, leg_txt, (22, 84), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (16, 185, 129), 1, cv2.LINE_AA)
+
+    return canvas
+
+
+def analyse_penalty_video(
+    video_path: Path,
+    config: AnalyserConfig,
+    ball_seed: BallSeed,
+    calibration: Optional[CalibrationData] = None,
+    timestamps_path: Optional[Path] = None,
+) -> PenaltyAnalysisReport:
+    """Run full single-kick analysis on a recorded video and output an annotated MP4."""
+    t_start = time.perf_counter()
+    video_path = Path(video_path)
+    out_dir = config.ensure_output_dir()
+    annotated_path = out_dir / f"{video_path.stem}_annotated.mp4"
+
+    timestamps_sec = load_frame_timestamps(timestamps_path)
+    used_real_ts = timestamps_sec is not None and len(timestamps_sec) > 1
+
+    raw_ball_dets: List[BallFrameDetection] = []
+    raw_pose_frames: List[PoseFrameMetrics] = []
+    width, height, fps = 0, 0, 30.0
+    processed_count = 0
+
+    # Pass 1: click-selected ball tracker (stationary camera, no neural net, cheap).
+    # It must see EVERY frame in order, so frame_stride is NOT applied here.
+    tracker: Optional[ClickedBallTracker] = None
+    for idx, t_sec, frame, w, h, v_fps in _iter_video_frames(video_path, timestamps_sec, 1):
+        width, height, fps = w, h, v_fps
+        if tracker is None:
+            tracker = ClickedBallTracker(ball_seed, w, h)
+        processed_count += 1
+        det = tracker.update(frame, idx, t_sec)
+        if det is not None:
+            raw_ball_dets.append(det)
+
+    # Pass 2: YOLOv8n-Pose only (one model in memory at a time, lowers peak RAM on 8 GB)
+    pose_analyser = PoseAnalyser(
+        model_path=config.pose_model_path,
+        conf_threshold=config.keypoint_conf_threshold,
+        imgsz=config.pose_imgsz,
+        device=config.device,
+    )
+    for idx, t_sec, frame, _, _, _ in _iter_video_frames(video_path, timestamps_sec, config.frame_stride):
+        pf = pose_analyser.detect_frame(frame, idx, t_sec)
+        if pf is not None:
+            raw_pose_frames.append(pf)
+    del pose_analyser
+    gc.collect()
+
+    if processed_count == 0 or width == 0 or height == 0:
+        raise RuntimeError(f"Video contained no readable frames: {video_path}")
+
+    ball_summary = compute_ball_kinematics(
+        raw_detections=raw_ball_dets,
+        frame_width=width,
+        frame_height=height,
+        total_processed_frames=processed_count,
+        used_real_timestamps=used_real_ts,
+        max_jump_diag_ratio=config.max_ball_jump_diag_ratio,
+    )
+    pose_summary = summarise_pose_sequence(
+        raw_frames=raw_pose_frames,
+        total_processed_frames=processed_count,
+        conf_threshold=config.keypoint_conf_threshold,
+    )
+    scorecard = compute_performance_scorecard(
+        pose_summary=pose_summary,
+        ball_summary=ball_summary,
+        config=config,
+        calibration=calibration,
+    )
+
+    # Pass 3: Render annotated video cleanly for Gradio playback
+    cap = cv2.VideoCapture(str(video_path))
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or processed_count
+    writer = cv2.VideoWriter(
+        str(annotated_path),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        fps / max(1, config.frame_stride),
+        (width, height),
+    )
+    ball_trail: List[Tuple[int, int]] = []
+    frame_idx = 0
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            if frame_idx % max(1, config.frame_stride) == 0:
+                b_det = ball_summary.detections.get(frame_idx)
+                p_det = pose_summary.frames.get(frame_idx)
+                if b_det is not None and not b_det.rejected_outlier:
+                    ball_trail.append((int(round(b_det.center_xy[0])), int(round(b_det.center_xy[1]))))
+                    if len(ball_trail) > 45:
+                        ball_trail.pop(0)
+                annotated = _draw_annotations(
+                    frame=frame,
+                    pose_frame=p_det,
+                    ball_frame=b_det,
+                    ball_trail=ball_trail,
+                    kicking_leg=pose_summary.kicking_leg,
+                    conf_threshold=config.keypoint_conf_threshold,
+                    calibration=calibration,
+                )
+                writer.write(annotated)
+            frame_idx += 1
+    finally:
+        cap.release()
+        writer.release()
+
+    elapsed = time.perf_counter() - t_start
+    return PenaltyAnalysisReport(
+        input_video_path=video_path,
+        annotated_video_path=annotated_path,
+        frame_width=width,
+        frame_height=height,
+        total_video_frames=total_frames,
+        processed_frames=processed_count,
+        video_fps=fps,
+        processing_time_sec=elapsed,
+        ball_summary=ball_summary,
+        pose_summary=pose_summary,
+        calibration=calibration,
+        scorecard=scorecard,
+    )
+FILE: app.py
+python
+"""Stage 7: Gradio operator interface for the Single-Player Penalty Kick Analyser.
+
+Live-recording workflow (stationary camera, NO file uploads):
+1. Operator enters the camera source (USB/DroidCam/Iriun index or IP Webcam URL) and clicks
+   "Test Camera & Grab Frame". If the camera cannot be opened: "Camera failed to open".
+2. Operator switches click mode to "Select ball" and CLICKS THE BALL on the frame. Only an object
+   that looks like that ball is tracked. (Optionally switch to "Calibrate length" for km/h.)
+3. Visitor steps up; operator clicks Start Recording (about 1 s before the kick) -> ONE kick -> Stop.
+4. Operator clicks Analyse Penalty Kick (colour+motion ball tracker + YOLOv8n-Pose on CPU).
+5. Displays annotated video, genuine measurements, and provisional Prototype Performance Index.
+6. Operator clicks Reset for the next visitor (ball selection and calibration are kept).
+"""
+
+from pathlib import Path
+from typing import List, Optional, Tuple
+import json
+
+import cv2
+import gradio as gr
+import numpy as np
+
+from ball_tracker import BallSeed, create_ball_seed
+from calibration import CalibrationData, PERSPECTIVE_LIMITATION_NOTE, build_calibration_from_points
+from camera_capture import OperatorVideoRecorder, parse_camera_source, test_camera_source
+from config import AnalyserConfig
+from video_processor import analyse_penalty_video
+
+
+CONFIG = AnalyserConfig()
+RECORDER = OperatorVideoRecorder(
+    output_dir=CONFIG.ensure_output_dir(),
+    target_fps=CONFIG.record_target_fps,
+    width=CONFIG.record_width,
+    height=CONFIG.record_height,
+)
+
+
+def _extract_first_frame_rgb(video_path: str) -> Optional[np.ndarray]:
+    if not video_path:
+        return None
+    cap = cv2.VideoCapture(video_path)
+    ok, frame = cap.read()
+    cap.release()
+    if not ok or frame is None:
+        return None
+    return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+
+def _draw_calibration_overlay(
+    image_rgb: Optional[np.ndarray],
+    points: List[Tuple[float, float]],
+) -> Optional[np.ndarray]:
+    if image_rgb is None:
+        return None
+    canvas = image_rgb.copy()
+    for idx, (x, y) in enumerate(points):
+        pt = (int(round(x)), int(round(y)))
+        cv2.circle(canvas, pt, 7, (5, 150, 105), -1)
+        cv2.putText(
+            canvas,
+            "P1" if idx == 0 else "P2",
+            (pt[0] + 10, pt[1] - 6),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (5, 150, 105),
+            2,
+            cv2.LINE_AA,
+        )
+    if len(points) == 2:
+        p1 = (int(round(points[0][0])), int(round(points[0][1])))
+        p2 = (int(round(points[1][0])), int(round(points[1][1])))
+        cv2.line(canvas, p1, p2, (5, 150, 105), 2, cv2.LINE_AA)
+    return canvas
+
+
+def _draw_ball_seed(image_rgb: np.ndarray, seed: Optional[BallSeed]) -> np.ndarray:
+    """Green circle + crosshair showing what the tracker thinks 'the ball' is."""
+    if seed is None:
+        return image_rgb
+    canvas = image_rgb.copy()
+    cx, cy = int(round(seed.point_xy[0])), int(round(seed.point_xy[1]))
+    cv2.circle(canvas, (cx, cy), max(3, int(round(seed.radius_px))), (0, 220, 60), 2, cv2.LINE_AA)
+    cv2.drawMarker(canvas, (cx, cy), (0, 220, 60), cv2.MARKER_CROSS, 12, 1, cv2.LINE_AA)
+    cv2.putText(canvas, "BALL", (cx + int(seed.radius_px) + 6, cy - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 220, 60), 2, cv2.LINE_AA)
+    return canvas
+
+
+def build_gradio_app() -> gr.Blocks:
+    with gr.Blocks(title="Football Penalty Kick Analyser — Beta Prototype") as demo:
+        gr.Markdown(
+            "# Football Penalty Kick Analyser (Beta Prototype)\n"
+            "Single stationary camera, single player, live recording. Click the ball once; "
+            "a colour+motion tracker follows only that ball, YOLOv8n-Pose reads the body (CPU)."
+        )
+
+        # Session states
+        recorded_video_state = gr.State(value=None)
+        timestamps_path_state = gr.State(value=None)
+        cal_base_image_state = gr.State(value=None)
+        cal_points_state = gr.State(value=[])
+        calibration_state = gr.State(value=None)
+        ball_seed_state = gr.State(value=None)
+
+        with gr.Row():
+            with gr.Column(scale=1):
+                gr.Markdown("### 1. Camera & Clip Input")
+                camera_source_input = gr.Textbox(
+                    label="Camera Source (index like 0 / 1, or Smartphone IP URL)",
+                    value="0",
+                    placeholder="0 or http://192.168.1.50:8080/video",
+                )
+                with gr.Row():
+                    test_cam_btn = gr.Button("Test Camera & Grab Frame")
+                    start_rec_btn = gr.Button("Start Recording", variant="primary")
+                    stop_rec_btn = gr.Button("Stop Recording", variant="stop")
+
+                operator_status = gr.Textbox(
+                    label="Operator Status",
+                    value="Ready. Enter the camera source and click Test Camera & Grab Frame.",
+                    interactive=False,
+                )
+
+                gr.Markdown("### 2. Pick the Ball (required) & Calibrate (optional)")
+                gr.Markdown(
+                    "Grab a frame, set **Click mode** to *Select ball*, then click the **centre of the ball**. "
+                    "A green circle shows what will be tracked (re-click if it looks wrong). "
+                    "To get km/h, switch to *Calibrate length*, click two points an exact known distance apart "
+                    "(crossbar height, cone spacing...), enter the length and press Apply. "
+                    "Without calibration, speed is shown in **px/s** only. "
+                    "Keep the camera fixed; if lighting or the ball changes, pick the ball again."
+                )
+                click_mode = gr.Radio(
+                    choices=["Select ball", "Calibrate length"],
+                    value="Select ball",
+                    label="Click mode",
+                )
+                ball_radius_override = gr.Slider(
+                    label="Ball radius override in px (0 = auto-detect from the click)",
+                    minimum=0, maximum=80, step=1, value=0,
+                )
+                cal_image = gr.Image(
+                    label="Camera Frame (click the ball, or the two calibration points)",
+                    interactive=False,
+                )
+                with gr.Row():
+                    known_len_input = gr.Number(
+                        label="Known Physical Length (metres)",
+                        value=None,
+                        precision=3,
+                        placeholder="e.g. 2.44",
+                    )
+                    ref_label_input = gr.Textbox(
+                        label="Reference Object Label",
+                        value="",
+                        placeholder="e.g. Goalpost height or 1m floor strip",
+                    )
+                with gr.Row():
+                    apply_cal_btn = gr.Button("Apply Calibration")
+                    clear_cal_btn = gr.Button("Clear Calibration")
+                cal_status = gr.Textbox(
+                    label="Calibration Status",
+                    value="Uncalibrated — ball speed will be shown in px/s only.",
+                    interactive=False,
+                )
+
+            with gr.Column(scale=1):
+                gr.Markdown("### 3. Analysis & Exhibition Scorecard")
+                with gr.Row():
+                    imgsz_dropdown = gr.Dropdown(
+                        label="Pose model input size (CPU speed vs detail)",
+                        choices=[640, 480, 320],
+                        value=640,
+                    )
+                    stride_slider = gr.Slider(
+                        label="Pose frame stride (1 = every frame; ball tracking always uses every frame)",
+                        minimum=1,
+                        maximum=3,
+                        step=1,
+                        value=1,
+                    )
+                with gr.Row():
+                    analyse_btn = gr.Button("Analyse Penalty Kick", variant="primary")
+                    reset_btn = gr.Button("Reset for Next Visitor")
+
+                annotated_video_out = gr.Video(label="Annotated Penalty Analysis Video")
+                scorecard_md = gr.Markdown("No kick analysed yet.")
+                raw_json_out = gr.JSON(label="Extracted Computer-Vision Measurements")
+
+        # --- Event Handlers ---
+        def on_test_camera(raw_src: str):
+            res = test_camera_source(parse_camera_source(raw_src))
+            if not res["ok"]:
+                return None, None, [], f"{res['error']}. Check the cable / phone app and the camera source, then try again."
+            frame = res["preview_frame_rgb"]
+            msg = (
+                f"Camera active ({res['width']}x{res['height']}, "
+                f"reported FPS: {res['reported_fps']:.1f}). Click the ball (mode: Select ball)."
+            )
+            return frame, frame, [], msg
+
+        def on_start_recording(raw_src: str, seed: Optional[BallSeed]):
+            if seed is None:
+                return "Select the ball first: grab a frame, then click the ball. (Recording not started.)"
+            try:
+                RECORDER.start(parse_camera_source(raw_src))
+                return "Recording in progress... Visitor may take one penalty kick. Click Stop Recording when finished."
+            except Exception as exc:
+                if str(exc).startswith("Camera failed to open"):
+                    return f"{exc}. Check the cable / phone app and the camera source, then try again."
+                return f"Could not start recording: {exc}"
+
+        def on_stop_recording():
+            try:
+                rec = RECORDER.stop()
+                first_rgb = _extract_first_frame_rgb(str(rec.video_path))
+                msg = (
+                    f"Recorded {rec.frame_count} frames in {rec.duration_sec:.2f}s "
+                    f"(measured {rec.measured_fps:.1f} FPS). Ready to analyse."
+                )
+                return str(rec.video_path), str(rec.timestamps_path), first_rgb, first_rgb, [], msg
+            except Exception as exc:
+                return None, None, None, None, [], f"Stop recording failed: {exc}"
+
+        def on_cal_image_click(
+            evt: gr.SelectData,
+            base_img,
+            points: List[Tuple[float, float]],
+            seed: Optional[BallSeed],
+            mode: str,
+            radius_override: float,
+        ):
+            # outputs: cal_image, cal_points_state, ball_seed_state, operator_status, cal_status
+            if base_img is None:
+                return gr.update(), points, seed, "Grab a camera frame first (Test Camera & Grab Frame).", gr.update()
+
+            if mode == "Select ball":
+                bgr = cv2.cvtColor(base_img, cv2.COLOR_RGB2BGR)
+                new_seed, msg = create_ball_seed(bgr, (float(evt.index[0]), float(evt.index[1])), float(radius_override or 0))
+                if new_seed is None:
+                    return gr.update(), points, seed, msg, gr.update()
+                shown = _draw_ball_seed(base_img, new_seed)
+                if len(points) > 0:
+                    shown = _draw_calibration_overlay(shown, points)
+                return shown, points, new_seed, msg, gr.update()
+
+            updated = list(points)
+            if len(updated) >= 2:
+                updated = []
+            updated.append((float(evt.index[0]), float(evt.index[1])))
+            annotated = _draw_calibration_overlay(_draw_ball_seed(base_img, seed), updated)
+            if len(updated) == 1:
+                status = f"Point 1 set at ({updated[0][0]:.0f}, {updated[0][1]:.0f}). Click Point 2."
+            else:
+                dx = updated[1][0] - updated[0][0]
+                dy = updated[1][1] - updated[0][1]
+                dist_px = (dx * dx + dy * dy) ** 0.5
+                status = f"Two points selected ({dist_px:.1f} px). Enter known metres and click Apply Calibration."
+            return annotated, updated, seed, gr.update(), status
+
+        def on_apply_calibration(points, known_m, ref_label):
+            if len(points) != 2:
+                return None, "Select exactly two points on the calibration frame first."
+            cal = build_calibration_from_points(points[0], points[1], known_m, ref_label or "")
+            if cal is None:
+                return None, "Invalid calibration: enter a positive length in metres (> 0) and two distinct points."
+            return (
+                cal,
+                f"Calibrated: {cal.known_length_m:.3f} m / {cal.reference_length_px:.1f} px "
+                f"= {cal.pixel_to_metre_ratio:.5f} m/px. {PERSPECTIVE_LIMITATION_NOTE}",
+            )
+
+        def on_clear_calibration(base_img, seed: Optional[BallSeed]):
+            shown = _draw_ball_seed(base_img, seed) if base_img is not None else base_img
+            return shown, [], None, "Uncalibrated — ball speed will be shown in px/s only."
+
+        def on_analyse(
+            video_path,
+            ts_path,
+            cal: Optional[CalibrationData],
+            imgsz: int,
+            stride: int,
+            seed: Optional[BallSeed],
+        ):
+            if not video_path:
+                return None, "No recorded penalty video available.", {}, "Please record a kick first."
+            if seed is None:
+                return None, "No ball selected.", {}, "Click the ball on a camera frame first, then analyse."
+            cfg = AnalyserConfig(
+                pose_imgsz=int(imgsz),
+                ball_imgsz=int(imgsz),
+                frame_stride=int(stride),
+            )
+            try:
+                report = analyse_penalty_video(
+                    video_path=Path(video_path),
+                    config=cfg,
+                    ball_seed=seed,
+                    calibration=cal,
+                    timestamps_path=Path(ts_path) if ts_path else None,
+                )
+            except Exception as exc:
+                return None, "Analysis failed.", {}, f"Analysis failed: {exc}"
+            data = report.to_display_dict()
+            sc = data["scorecard"]
+            bm = data["ball_metrics"]
+            pm = data["pose_metrics_2d"]
+
+            ball_speed_line = (
+                f"**{bm['peak_speed_km_h']} km/h** ({bm['peak_speed_m_s']} m/s · {bm['peak_speed_px_s']} px/s)"
+                if bm["peak_speed_km_h"] is not None
+                else (
+                    f"**{bm['peak_speed_px_s']} px/s** *(uncalibrated — km/h omitted)*"
+                    if bm["peak_speed_px_s"] is not None
+                    else "Not detected"
+                )
+            )
+
+            md = (
+                f"### Prototype Performance Index: **{sc['overall_prototype_index'] if sc['overall_prototype_index'] is not None else 'Insufficient data'} / 100**\n"
+                f"- **Form:** {sc['form_score'] if sc['form_score'] is not None else 'N/A'} / 100\n"
+                f"- **Technique:** {sc['technique_score'] if sc['technique_score'] is not None else 'N/A'} / 100\n"
+                f"- **Power:** {sc['power_score'] if sc['power_score'] is not None else 'N/A'} / 100\n\n"
+                f"**Peak Ball Speed:** {ball_speed_line}  \n"
+                f"**Detected Kicking Leg:** {pm['kicking_leg'] or 'Undetermined'} "
+                f"(Supporting: {pm['supporting_leg'] or 'Undetermined'})  \n"
+                f"**Mean Torso Lean (2D):** {pm['mean_torso_inclination_deg']} deg  \n"
+                f"**Kicking Foot Peak Speed:** {pm['kicking_foot_peak_speed_px_s']} px/s  \n"
+                f"**CPU Processing Time:** {data['processing_time_sec']} s\n\n"
+                f"*{sc['disclaimer']}*"
+            )
+            return str(report.annotated_video_path), md, data, f"Analysis complete in {data['processing_time_sec']}s."
+
+        def on_reset_visitor():
+            return (
+                None,
+                None,
+                None,
+                "Session reset for next visitor. Ball selection and calibration kept.",
+                {},
+                "Ready for next penalty kick.",
+            )
+
+        test_cam_btn.click(
+            on_test_camera,
+            inputs=[camera_source_input],
+            outputs=[cal_base_image_state, cal_image, cal_points_state, operator_status],
+        )
+        start_rec_btn.click(
+            on_start_recording,
+            inputs=[camera_source_input, ball_seed_state],
+            outputs=[operator_status],
+        )
+        stop_rec_btn.click(
+            on_stop_recording,
+            outputs=[
+                recorded_video_state,
+                timestamps_path_state,
+                cal_base_image_state,
+                cal_image,
+                cal_points_state,
+                operator_status,
+            ],
+        )
+        cal_image.select(
+            on_cal_image_click,
+            inputs=[cal_base_image_state, cal_points_state, ball_seed_state, click_mode, ball_radius_override],
+            outputs=[cal_image, cal_points_state, ball_seed_state, operator_status, cal_status],
+        )
+        apply_cal_btn.click(
+            on_apply_calibration,
+            inputs=[cal_points_state, known_len_input, ref_label_input],
+            outputs=[calibration_state, cal_status],
+        )
+        clear_cal_btn.click(
+            on_clear_calibration,
+            inputs=[cal_base_image_state, ball_seed_state],
+            outputs=[cal_image, cal_points_state, calibration_state, cal_status],
+        )
+        analyse_btn.click(
+            on_analyse,
+            inputs=[
+                recorded_video_state,
+                timestamps_path_state,
+                calibration_state,
+                imgsz_dropdown,
+                stride_slider,
+                ball_seed_state,
+            ],
+            outputs=[annotated_video_out, scorecard_md, raw_json_out, operator_status],
+        )
+        reset_btn.click(
+            on_reset_visitor,
+            outputs=[
+                recorded_video_state,
+                timestamps_path_state,
+                annotated_video_out,
+                scorecard_md,
+                raw_json_out,
+                operator_status,
+            ],
+        )
+
+    return demo
+
+
+if __name__ == "__main__":
+    app = build_gradio_app()
+    app.launch(server_name="127.0.0.1", server_port=7860, inbrowser=True)
+FILE: test_ball_tracker.py
+python
+"""Synthetic test for the click-to-select ball tracker (no camera, no YOLO needed).
+
+Run with:
+    python -m unittest test_ball_tracker.py -v
+Builds a fake stationary-camera clip: ball on the spot, a player's leg and a white
+sock passing through, then the ball is kicked. Checks the tracker follows ONLY the ball.
+"""
+
+import math
+import unittest
+
+import cv2
+import numpy as np
+
+from ball_detector import compute_ball_kinematics
+from ball_tracker import ClickedBallTracker, create_ball_seed
+
+W, H, FPS = 1280, 720, 30
+
+
+def _make_clip(kind: str, seed_rng: int = 1):
+    rng = np.random.default_rng(seed_rng)
+    bg = np.zeros((H, W, 3), np.uint8)
+    bg[:] = (60, 140, 70)
+    bg = cv2.add(bg, rng.integers(0, 25, (H, W, 3), dtype=np.uint8))
+    cv2.rectangle(bg, (100, 600), (1180, 612), (240, 240, 240), -1)   # white pitch line
+    cv2.circle(bg, (640, 520), 6, (245, 245, 245), -1)                # penalty spot
+    cv2.rectangle(bg, (900, 200), (930, 250), (30, 30, 220), -1)      # red cone
+
+    def ball(img, x, y, r, v=(0, 0)):
+        steps = 4 if (v[0] or v[1]) else 1
+        for j in range(steps):
+            px, py = int(x - v[0] * 0.5 * j / steps), int(y - v[1] * 0.5 * j / steps)
+            cv2.circle(img, (px, py), r, (245, 245, 245) if kind == "white" else (0, 140, 255), -1)
+            for ang in (0, 72, 144, 216, 288):
+                qx = int(px + 0.55 * r * math.cos(math.radians(ang)))
+                qy = int(py + 0.55 * r * math.sin(math.radians(ang)))
+                cv2.circle(img, (qx, qy), max(2, r // 4), (20, 20, 20) if kind == "white" else (0, 60, 150), -1)
+
+    start, v, r = (500.0, 520.0), (65.0, -16.0), 14
+    frames = []
+    for k in range(95):
+        f = cv2.add(bg.copy(), rng.integers(0, 6, (H, W, 3), dtype=np.uint8))
+        if 40 <= k < 52:
+            lx = 300 + (k - 40) * 18
+            cv2.rectangle(f, (lx, 440), (lx + 40, 600), (120, 40, 20), -1)   # leg
+        if 50 <= k < 75:
+            sx = 700 - (k - 50) * 14
+            cv2.rectangle(f, (sx, 470), (sx + 22, 540), (250, 250, 250), -1)  # white sock
+        if k < 55:
+            ball(f, *start, r)
+        else:
+            n = k - 55
+            p = (start[0] + v[0] * n, start[1] + v[1] * n + 0.8 * n * n)
+            if 0 < p[0] < W and 0 < p[1] < H:
+                ball(f, p[0], p[1], r, v=(v[0], v[1] + 1.6 * n))
+        frames.append(f)
+    return frames
+
+
+class TestClickedBallTracker(unittest.TestCase):
+    def _run(self, kind):
+        frames = _make_clip(kind)
+        seed, msg = create_ball_seed(frames[0], (502, 519))   # slightly off-centre click
+        self.assertIsNotNone(seed, msg)
+        self.assertAlmostEqual(seed.radius_px, 14, delta=4)
+        tracker = ClickedBallTracker(seed, W, H)
+        dets = [d for i, f in enumerate(frames) if (d := tracker.update(f, i, i / FPS)) is not None]
+        return dets
+
+    def test_white_ball_tracked_through_distractors(self):
+        dets = self._run("white")
+        still = [d for d in dets if d.frame_index < 55]
+        flying = [d for d in dets if d.frame_index >= 55]
+        for d in still:  # sits on the spot: must stay on the ball, not the sock / line / penalty spot
+            self.assertLess(math.hypot(d.center_xy[0] - 500, d.center_xy[1] - 520), 4.0)
+        self.assertGreaterEqual(len(flying), 10)
+        summary = compute_ball_kinematics(dets, W, H, 95, True)
+        self.assertAlmostEqual(summary.peak_speed_px_s, 2008, delta=200)
+
+    def test_orange_ball(self):
+        dets = self._run("orange")
+        self.assertGreaterEqual(len([d for d in dets if d.frame_index >= 55]), 10)
+
+    def test_click_outside_image_rejected(self):
+        frames = _make_clip("white")
+        seed, _ = create_ball_seed(frames[0], (-5, 10))
+        self.assertIsNone(seed)
+
+
+if __name__ == "__main__":
+    unittest.main()
+FILE: test_pipeline.py
+python
+"""Unit tests for geometry, calibration, ball speed, leg detection, and scoring.
+
+Run with:
+    python -m unittest test_pipeline.py -v
+"""
+
+import unittest
+import numpy as np
+
+from ball_detector import BallFrameDetection, compute_ball_kinematics
+from calibration import build_calibration_from_points
+from config import AnalyserConfig, COCO_KEYPOINTS
+from pose_analyser import (
+    PoseFrameMetrics,
+    calculate_three_point_angle,
+    calculate_torso_inclination_deg,
+    summarise_pose_sequence,
+)
+from scoring import compute_performance_scorecard
+
+
+class TestPenaltyPipeline(unittest.TestCase):
+    def test_three_point_right_angle(self):
+        angle = calculate_three_point_angle((0.0, 1.0), (0.0, 0.0), (1.0, 0.0))
+        self.assertIsNotNone(angle)
+        self.assertAlmostEqual(angle, 90.0, places=3)
+
+    def test_calibration_math_and_uncalibrated_safety(self):
+        # 2.0 metres spanning 200 pixels => 0.01 m/px
+        cal = build_calibration_from_points((100, 100), (300, 100), 2.0, "2m floor tape")
+        self.assertIsNotNone(cal)
+        self.assertAlmostEqual(cal.pixel_to_metre_ratio, 0.01, places=5)
+        # 1000 px/s * 0.01 m/px = 10 m/s = 36 km/h
+        self.assertAlmostEqual(cal.px_per_sec_to_m_per_sec(1000.0), 10.0, places=4)
+        self.assertAlmostEqual(cal.px_per_sec_to_km_per_h(1000.0), 36.0, places=4)
+
+        # Invalid calibration returns None (must never fabricate km/h)
+        bad_cal = build_calibration_from_points((100, 100), (100, 100), 2.0)
+        self.assertIsNone(bad_cal)
+
+    def test_ball_speed_uses_actual_timestamps(self):
+        # Ball moves 100 px over 0.1s => 1000 px/s even if frame index skipped
+        dets = [
+            BallFrameDetection(0, 0.00, (90, 90, 110, 110), (100.0, 100.0), 0.9),
+            BallFrameDetection(3, 0.10, (190, 90, 210, 110), (200.0, 100.0), 0.9),
+        ]
+        summary = compute_ball_kinematics(dets, 1280, 720, total_processed_frames=4, used_real_timestamps=True)
+        self.assertAlmostEqual(summary.peak_speed_px_s, 1000.0, places=2)
+
+    def test_left_footed_kicker_detected_without_right_leg_bias(self):
+        frames = []
+        for idx, t in enumerate([0.0, 0.05, 0.10]):
+            xy = np.zeros((17, 2), dtype=np.float64)
+            conf = np.full(17, 0.9, dtype=np.float64)
+            xy[COCO_KEYPOINTS["left_shoulder"]] = [300, 200]
+            xy[COCO_KEYPOINTS["right_shoulder"]] = [340, 200]
+            xy[COCO_KEYPOINTS["left_hip"]] = [305, 340]
+            xy[COCO_KEYPOINTS["right_hip"]] = [335, 340]
+            xy[COCO_KEYPOINTS["left_knee"]] = [300, 460]
+            xy[COCO_KEYPOINTS["right_knee"]] = [338, 460]
+            # Left ankle swings 80 px per step; right ankle stays planted
+            xy[COCO_KEYPOINTS["left_ankle"]] = [260 + idx * 80, 560]
+            xy[COCO_KEYPOINTS["right_ankle"]] = [340, 580]
+
+            frames.append(
+                PoseFrameMetrics(
+                    frame_index=idx,
+                    timestamp_sec=t,
+                    keypoints_xy=xy,
+                    keypoints_conf=conf,
+                    torso_inclination_deg=calculate_torso_inclination_deg(xy, conf, 0.5),
+                    left_knee_angle_deg=95.0,
+                    right_knee_angle_deg=160.0,
+                )
+            )
+        pose_summary = summarise_pose_sequence(frames, total_processed_frames=3, conf_threshold=0.5)
+        self.assertEqual(pose_summary.kicking_leg, "left")
+        self.assertEqual(pose_summary.supporting_leg, "right")
+
+        ball_summary = compute_ball_kinematics(
+            [
+                BallFrameDetection(0, 0.00, (390, 550, 410, 570), (400.0, 560.0), 0.9),
+                BallFrameDetection(1, 0.05, (450, 530, 470, 550), (460.0, 540.0), 0.9),
+            ],
+            1280,
+            720,
+            total_processed_frames=3,
+            used_real_timestamps=True,
+        )
+        scorecard = compute_performance_scorecard(pose_summary, ball_summary, AnalyserConfig(), calibration=None)
+        self.assertIsNotNone(scorecard.overall_score)
+        self.assertFalse(scorecard.power_used_calibrated_kmh)
+
+
+if __name__ == "__main__":
+    unittest.main()
+FILE: benchmark_openvino.py
+python
+"""Stage 8: Empirical CPU & OpenVINO benchmark script for Intel Core i3-1215U.
+
+Rule (Part 10): Measure actual performance on the target laptop rather than
+quoting theoretical FPS figures.
+
+Usage:
+    python benchmark_openvino.py --video path/to/sample_penalty.mp4 --frames 60
+    python benchmark_openvino.py --video path/to/sample_penalty.mp4 --frames 60 --export-openvino
+"""
+
+import argparse
+import gc
+import os
+import time
+from pathlib import Path
+from typing import List
+
+import cv2
+import numpy as np
+import psutil
+from ultralytics import YOLO
+
+
+def _rss_mb() -> float:
+    return psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024)
+
+
+def _load_sample_frames(video_path: Path, max_frames: int) -> List[np.ndarray]:
+    frames: List[np.ndarray] = []
+    if video_path.exists():
+        cap = cv2.VideoCapture(str(video_path))
+        while len(frames) < max_frames:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            frames.append(frame)
+        cap.release()
+    if not frames:
+        print("[Info] No sample video found — using synthetic 1280x720 frames for timing only.")
+        rng = np.random.default_rng(42)
+        frames = [rng.integers(0, 255, size=(720, 1280, 3), dtype=np.uint8) for _ in range(max_frames)]
+    return frames
+
+
+def benchmark_model(model_source: str, label: str, frames: List[np.ndarray], imgsz: int) -> dict:
+    gc.collect()
+    mem_before = _rss_mb()
+    model = YOLO(model_source)
+
+    # Warm-up (excluded from timed FPS)
+    for _ in range(min(3, len(frames))):
+        model.predict(frames[0], imgsz=imgsz, device="cpu", verbose=False)
+
+    t0 = time.perf_counter()
+    for frame in frames:
+        model.predict(frame, imgsz=imgsz, device="cpu", verbose=False)
+    elapsed = time.perf_counter() - t0
+    mem_after = _rss_mb()
+
+    del model
+    gc.collect()
+
+    fps = len(frames) / max(elapsed, 1e-6)
+    ms_per_frame = (elapsed / len(frames)) * 1000.0
+    return {
+        "label": label,
+        "imgsz": imgsz,
+        "frames": len(frames),
+        "mean_ms": round(ms_per_frame, 1),
+        "fps": round(fps, 2),
+        "rss_mb": round(mem_after, 1),
+        "rss_delta_mb": round(mem_after - mem_before, 1),
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Benchmark YOLOv8n / YOLOv8n-Pose CPU vs OpenVINO")
+    parser.add_argument("--video", type=str, default="sample_penalty.mp4", help="Sample penalty clip")
+    parser.add_argument("--frames", type=int, default=45, help="Number of frames to time")
+    parser.add_argument("--export-openvino", action="store_true", help="Export and benchmark OpenVINO IR")
+    args = parser.parse_args()
+
+    frames = _load_sample_frames(Path(args.video), args.frames)
+    results = []
+
+    for model_pt in ["yolov8n.pt", "yolov8n-pose.pt"]:
+        for imgsz in [640, 480, 320]:
+            print(f"Benchmarking PyTorch CPU | {model_pt} | imgsz={imgsz}...")
+            results.append(benchmark_model(model_pt, f"PyTorch:{model_pt}", frames, imgsz))
+
+        if args.export_openvino:
+            for imgsz in [640, 480, 320]:
+                print(f"Exporting & benchmarking OpenVINO | {model_pt} | imgsz={imgsz}...")
+                exported = YOLO(model_pt).export(format="openvino", imgsz=imgsz)
+                results.append(benchmark_model(str(exported), f"OpenVINO:{model_pt}", frames, imgsz))
+
+    print("\n=== Measured Intel CPU Benchmark Results ===")
+    print(f"{'Model & Runtime':<28} {'imgsz':>6} {'ms/frame':>10} {'FPS':>8} {'RSS (MB)':>10}")
+    print("-" * 68)
+    for row in results:
+        print(
+            f"{row['label']:<28} {row['imgsz']:>6} {row['mean_ms']:>10.1f} "
+            f"{row['fps']:>8.2f} {row['rss_mb']:>10.1f}"
+        )
+
+
+if __name__ == "__main__":
+    main()
+FILE: README_WINDOWS_SETUP.md
+markdown
+# Football Penalty Kick Analyser — Windows 11 Beta Setup Guide
+
+Target Hardware: **Intel Core i3-1215U (6C/8T) · 8 GB RAM · Intel UHD Graphics · Windows 11 (CPU-only)**
+
+---
+
+## 1. Python Environment Setup (Windows 11 PowerShell)
+
+1. Install **Python 3.10 or 3.11 (64-bit)** from `python.org` (check *"Add python.exe to PATH"*).
+2. Open PowerShell inside this `python_prototype` folder and create a virtual environment:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+```
+
+3. Install **CPU-only PyTorch first** (avoids downloading ~2.5 GB of unused CUDA packages on an 8 GB RAM Intel laptop):
+
+```powershell
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+```
+
+4. Install the remaining project dependencies:
+
+```powershell
+pip install -r requirements.txt
+```
+
+---
+
+## 2. Installing the Baseline YOLO Models
+
+Both confirmed baseline models (`yolov8n.pt` and `yolov8n-pose.pt`, ~6.5 MB each) download automatically on first run, or you can pre-download them while online before the school exhibition:
+
+```powershell
+python -c "from ultralytics import YOLO; YOLO('yolov8n.pt'); YOLO('yolov8n-pose.pt'); print('Models ready!')"
+```
+
+Verify both `.pt` files exist in the working directory so the exhibition works **100% offline**.
+
+---
+
+## 3. Smartphone Camera Connection Options (Beta Comparison)
+
+Camera hardware and placement remain intentionally flexible during beta testing. Choose whichever method gives the most reliable local frame rate on your setup:
+
+| Option | Connection | How to enter in `app.py` | Pros / Trade-offs |
+| :--- | :--- | :--- | :--- |
+| **A. DroidCam / Iriun Webcam (USB)** *(Recommended for exhibition)* | USB cable + free PC client | `1` (or `0` if replacing laptop webcam) | Zero Wi-Fi congestion at a crowded school exhibition; low latency; standard OpenCV index. |
+| **B. IP Webcam (Android) / EpocCam** | Local Wi-Fi hotspot | `http://<phone-ip>:8080/video` | No cable needed; sensitive to school Wi-Fi interference unless using a dedicated phone hotspot. |
+| **C. Pre-recorded Smartphone Clip** | Transfer `.mp4` / `.mov` | Upload via Gradio clip uploader | Ideal for Stage 2–6 testing and repeatable benchmarks before live camera setup. |
+
+---
+
+## 4. Running Unit Tests & Verifying Stages
+
+Run the automated math/calibration/leg-detection tests first:
+
+```powershell
+python -m unittest test_pipeline.py -v
+```
+
+### Incremental Testing Checklist (Stages 1–8)
+- **Stage 1 (Camera & Recording):** Run `python app.py`, enter camera source (`0`, `1`, or URL), click **Test Camera & Grab Frame**, then test **Start Recording → Stop Recording** on a short 4-second clip.
+- **Stage 2–4 (Detection & Measurements):** Upload or record a single kick, click **Analyse Penalty Kick** without calibration, verify ball bounding box, skeleton overlay, kicking-leg detection (test both right-footed and left-footed kicks!), and `px/s` readout.
+- **Stage 5 (Calibration):** Place a measured object (e.g., 1.00 m floor tape or goalpost height) near the penalty kick plane, click two endpoints on the calibration frame, enter metres, click **Apply Calibration**, and confirm `m/s` and `km/h` appear alongside the perspective limitation note.
+- **Stage 6–7 (Scorecard & Reset):** Confirm Form, Technique, Power, and Overall Prototype Index render, then test **Reset for Next Visitor**.
+- **Stage 8 (Intel i3-1215U OpenVINO Benchmark):**
+  ```powershell
+  pip install openvino
+  python benchmark_openvino.py --video session_outputs/your_clip.mp4 --frames 45 --export-openvino
+  ```
+  Compare measured `ms/frame`, `FPS`, and `RSS (MB)` before deciding whether to switch `config.py` to OpenVINO IR directories or reduce `imgsz` to `480`.
+
+---
+
+## 5. Launching the Exhibition Prototype
+
+```powershell
+python app.py
+```
+
+Gradio will open automatically at `http://127.0.0.1:7860`.

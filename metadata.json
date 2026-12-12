@@ -1,0 +1,6 @@
+{
+  "name": "Penalty Kick Analyser",
+  "description": "Single-camera football penalty-kick computer vision prototype with live pose/ball analysis, known-length calibration, provisional scorecard, and complete Intel i3-1215U Python beta codebase.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
