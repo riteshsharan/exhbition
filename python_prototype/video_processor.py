@@ -35,6 +35,7 @@ from calibration import (
 )
 from camera_capture import cleanup_old_sessions, load_frame_timestamps
 from config import AnalyserConfig, COCO_KEYPOINTS, SKELETON_EDGES
+from goal_detector import GoalCalibrationData, GoalDetectionResult, detect_goal_crossing
 from pose_analyser import (
     IMPACT_FOOT_ANGLE_NOTE,
     PoseAnalysisSummary,
@@ -62,6 +63,8 @@ class PenaltyAnalysisReport:
     pose_summary: PoseAnalysisSummary
     calibration: Optional[CalibrationData]
     scorecard: PerformanceScorecard
+    goal_calibration: Optional[GoalCalibrationData] = None
+    goal_detection: Optional[GoalDetectionResult] = None
     kick_window_frames: Tuple[int, int] = (0, 0)
     stage_timings_sec: Dict[str, float] = field(default_factory=dict)
     cleaned_old_files: int = 0
@@ -170,6 +173,16 @@ class PenaltyAnalysisReport:
                     "limitation_note": PERSPECTIVE_LIMITATION_NOTE,
                 }
             ),
+            "goal_calibration": (
+                self.goal_calibration.to_summary_dict(self.frame_width, self.frame_height)
+                if self.goal_calibration is not None
+                else {"is_valid": False, "status": "Goalposts not calibrated"}
+            ),
+            "goal_detection": (
+                self.goal_detection.to_display_dict()
+                if self.goal_detection is not None
+                else {"status": "NOT_CALIBRATED", "reason": "Goalposts not calibrated yet."}
+            ),
             "kick_window_frames": list(self.kick_window_frames),
             "snapshots": [str(p) for p, _ in self.snapshot_items],
             "stage_timings_sec": self.stage_timings_sec,
@@ -221,9 +234,28 @@ def _draw_annotations(
     conf_threshold: float,
     calibration: Optional[CalibrationData],
     banner_title: str,
+    goal_calibration: Optional[GoalCalibrationData] = None,
+    goal_detection: Optional[GoalDetectionResult] = None,
 ) -> np.ndarray:
-    """Draw ball trail, impact vs plant skeleton highlights, and telemetry (no L/R labels)."""
+    """Draw ball trail, goalposts, impact vs plant skeleton highlights, and telemetry."""
     canvas = frame.copy()
+    fh, fw = canvas.shape[:2]
+
+    # 0. Draw perspective-calibrated goalpost boundaries if available
+    if goal_calibration is not None and goal_calibration.validate(fw, fh)[0]:
+        lb, lt, rt, rb = goal_calibration.get_canonical_quad_px(fw, fh)
+        ilb = (int(round(lb[0])), int(round(lb[1])))
+        ilt = (int(round(lt[0])), int(round(lt[1])))
+        irt = (int(round(rt[0])), int(round(rt[1])))
+        irb = (int(round(rb[0])), int(round(rb[1])))
+        cv2.line(canvas, ilb, ilt, (0, 215, 255), 2, cv2.LINE_AA)
+        cv2.line(canvas, irb, irt, (0, 215, 255), 2, cv2.LINE_AA)
+        cv2.line(canvas, ilt, irt, (0, 215, 255), 2, cv2.LINE_AA)
+        cv2.line(canvas, ilb, irb, (255, 200, 0), 2, cv2.LINE_AA)
+        if goal_detection is not None and goal_detection.crossing_xy is not None:
+            cx, cy = int(round(goal_detection.crossing_xy[0])), int(round(goal_detection.crossing_xy[1]))
+            mark_col = (16, 220, 90) if goal_detection.status == "GOAL" else (0, 140, 255)
+            cv2.drawMarker(canvas, (cx, cy), mark_col, cv2.MARKER_TILTED_CROSS, 16, 2, cv2.LINE_AA)
 
     # 1. Draw ball trajectory trail & current bounding box
     for i in range(1, len(ball_trail)):
@@ -326,7 +358,8 @@ def _draw_annotations(
 
     # 3. Compact top-left telemetry strip
     overlay = canvas.copy()
-    cv2.rectangle(overlay, (12, 12), (470, 118), (15, 23, 42), -1)
+    strip_h = 142 if (goal_detection is not None and goal_detection.status != "NOT_CALIBRATED") else 118
+    cv2.rectangle(overlay, (12, 12), (470, strip_h), (15, 23, 42), -1)
     cv2.addWeighted(overlay, 0.72, canvas, 0.28, 0, canvas)
 
     torso_txt = (
@@ -352,6 +385,25 @@ def _draw_annotations(
     cv2.putText(canvas, f"Ball: {ball_txt}", (22, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 255), 1, cv2.LINE_AA)
     cv2.putText(canvas, f"Torso lean (2D): {torso_txt}", (22, 82), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (226, 232, 240), 1, cv2.LINE_AA)
     cv2.putText(canvas, f"Impact foot angle: {foot_angle_txt}", (22, 106), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 200, 255), 1, cv2.LINE_AA)
+    if goal_detection is not None and goal_detection.status != "NOT_CALIBRATED":
+        spot_txt = f" ({goal_detection.spot_label})" if goal_detection.spot_label else ""
+        goal_col = (
+            (16, 220, 90)
+            if goal_detection.status == "GOAL"
+            else (0, 200, 255)
+            if goal_detection.status == "UNCERTAIN"
+            else (120, 160, 255)
+        )
+        cv2.putText(
+            canvas,
+            f"Goal check: {goal_detection.status}{spot_txt}",
+            (22, 130),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.50,
+            goal_col,
+            1,
+            cv2.LINE_AA,
+        )
 
     return canvas
 
@@ -366,6 +418,8 @@ def _save_key_snapshots(
     pose_summary: PoseAnalysisSummary,
     calibration: Optional[CalibrationData],
     conf_threshold: float,
+    goal_calibration: Optional[GoalCalibrationData] = None,
+    goal_detection: Optional[GoalDetectionResult] = None,
 ) -> List[Tuple[Path, str]]:
     """Save up to 3 annotated JPEG snapshots from the kick window (launch, peak speed, end)."""
     launch_idx = (
@@ -419,6 +473,8 @@ def _save_key_snapshots(
                 conf_threshold=conf_threshold,
                 calibration=calibration,
                 banner_title=caption,
+                goal_calibration=goal_calibration,
+                goal_detection=goal_detection,
             )
             snap_path = out_dir / f"{video_path.stem}_snap_{slot_key}.jpg"
             if cv2.imwrite(str(snap_path), annotated, [cv2.IMWRITE_JPEG_QUALITY, 90]):
@@ -434,6 +490,7 @@ def analyse_penalty_video(
     calibration: Optional[CalibrationData] = None,
     timestamps_path: Optional[Path] = None,
     progress_cb: Optional[ProgressCallback] = None,
+    goal_calibration: Optional[GoalCalibrationData] = None,
 ) -> PenaltyAnalysisReport:
     """Run full single-kick analysis (kick-window pose + optional 3 annotated JPEG snapshots)."""
 
@@ -594,6 +651,16 @@ def analyse_penalty_video(
         config=config,
         calibration=effective_cal,
     )
+    goal_detection = detect_goal_crossing(
+        detections=list(ball_summary.detections.values()),
+        goal_cal=goal_calibration,
+        frame_width=width,
+        frame_height=height,
+        ball_seed_xy=ball_seed.point_xy,
+        ball_seed_radius_px=ball_seed.radius_px,
+        ball_seed_frame_size=ball_seed.frame_size,
+        ball_diameter_m=config.ball_diameter_m,
+    )
     stage_timings["scoring_sec"] = round(time.perf_counter() - t_score_start, 2)
 
     # ------------------------------------------------------------------
@@ -614,6 +681,8 @@ def analyse_penalty_video(
                 pose_summary=pose_summary,
                 calibration=effective_cal,
                 conf_threshold=config.keypoint_conf_threshold,
+                goal_calibration=goal_calibration,
+                goal_detection=goal_detection,
             )
         except Exception:
             snapshot_items = []
@@ -639,6 +708,8 @@ def analyse_penalty_video(
         pose_summary=pose_summary,
         calibration=effective_cal,
         scorecard=scorecard,
+        goal_calibration=goal_calibration,
+        goal_detection=goal_detection,
         kick_window_frames=(win_start, win_end),
         stage_timings_sec=stage_timings,
         cleaned_old_files=cleaned_files,

@@ -287,6 +287,13 @@ class ClickedBallTracker:
 
     @staticmethod
     def _make_det(c: _Cand, frame_index: int, t_sec: float, in_flight: bool = False) -> BallFrameDetection:
+        bw = max(1.0, float(c.bbox[2] - c.bbox[0]))
+        bh = max(1.0, float(c.bbox[3] - c.bbox[1]))
+        # Use minor-axis radius when elongated by motion blur, otherwise area-equivalent radius
+        if max(bw, bh) / min(bw, bh) > 1.35:
+            apparent_r = 0.5 * min(bw, bh)
+        else:
+            apparent_r = math.sqrt(max(1.0, float(c.area)) / math.pi)
         return BallFrameDetection(
             frame_index=frame_index,
             timestamp_sec=float(t_sec),
@@ -294,6 +301,7 @@ class ClickedBallTracker:
             center_xy=(float(c.cx), float(c.cy)),
             confidence=float(min(1.0, c.colour)),
             in_flight=in_flight,
+            apparent_radius_px=float(apparent_r),
         )
 
     def update(

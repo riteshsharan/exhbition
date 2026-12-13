@@ -24,6 +24,7 @@ class BallFrameDetection:
     smoothed_speed_px_s: Optional[float] = None
     rejected_outlier: bool = False
     in_flight: bool = False
+    apparent_radius_px: Optional[float] = None
 
 
 @dataclass
