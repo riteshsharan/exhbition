@@ -1,4 +1,4 @@
-import type { BallDetection, BallSeed, Point2D } from '../types/analysis';
+﻿import type { BallDetection, BallSeed, Point2D } from '../types/analysis';
 
 const H_BINS = 12;
 const S_BINS = 8;
@@ -452,23 +452,26 @@ export class BrowserClickedBallTracker {
     c: CandidateBlob,
     frameIndex: number,
     tSec: number,
-    inFlight = false
+    inFlight: boolean
   ): BallDetection {
     const inv = 1 / this.workScale;
-    const x1 = c.bbox.x1 * inv;
-    const y1 = c.bbox.y1 * inv;
-    const x2 = c.bbox.x2 * inv;
-    const y2 = c.bbox.y2 * inv;
-    const bw = Math.max(1, x2 - x1);
-    const bh = Math.max(1, y2 - y1);
+    const bw = Math.max(1, (c.bbox.x2 - c.bbox.x1) * inv);
+    const bh = Math.max(1, (c.bbox.y2 - c.bbox.y1) * inv);
+    const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
     const apparentRadiusPx =
-      Math.max(bw, bh) / Math.min(bw, bh) > 1.35
+      aspect > 1.35
         ? 0.5 * Math.min(bw, bh)
-        : Math.sqrt(Math.max(1, c.area * inv * inv) / Math.PI);
+        : Math.sqrt(Math.max(1, c.area) / Math.PI) * inv;
+
     return {
       frameIndex,
       timestampSec: tSec,
-      bbox: { x1, y1, x2, y2 },
+      bbox: {
+        x1: c.bbox.x1 * inv,
+        y1: c.bbox.y1 * inv,
+        x2: c.bbox.x2 * inv,
+        y2: c.bbox.y2 * inv,
+      },
       center: { x: c.cx * inv, y: c.cy * inv },
       confidence: Math.min(1, c.colour),
       displacementPx: null,

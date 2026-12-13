@@ -171,15 +171,38 @@ def select_kicker_index(
     boxes_xyxy: Optional[np.ndarray],
     ball_seed_xy: Optional[Tuple[float, float]],
     conf_threshold: float = 0.50,
+    person_seed_xy: Optional[Tuple[float, float]] = None,
 ) -> int:
-    """Choose the kicker as the person whose feet/bbox are nearest to `ball_seed_xy`.
+    """Choose the kicker closest to `person_seed_xy` (if selected), else nearest `ball_seed_xy`.
 
     Falls back to largest bounding box (or highest mean keypoint confidence) only
-    when `ball_seed_xy` is not supplied.
+    when neither seed is supplied.
     """
     n = len(xy_all)
     if n <= 1:
         return 0
+
+    if person_seed_xy is not None:
+        px, py = float(person_seed_xy[0]), float(person_seed_xy[1])
+        best_idx = 0
+        best_score = (float("inf"), float("inf"))
+        for i in range(n):
+            box_dist = (
+                _point_to_box_distance((px, py), boxes_xyxy[i])
+                if (boxes_xyxy is not None and i < len(boxes_xyxy))
+                else float("inf")
+            )
+            valid = conf_all[i] >= conf_threshold
+            if np.any(valid):
+                pts = xy_all[i, valid]
+                kpt_dist = float(np.min(np.hypot(pts[:, 0] - px, pts[:, 1] - py)))
+            else:
+                kpt_dist = float("inf")
+            score = (box_dist, kpt_dist)
+            if score < best_score:
+                best_score = score
+                best_idx = i
+        return best_idx
 
     if ball_seed_xy is not None:
         la = COCO_KEYPOINTS["left_ankle"]
@@ -236,8 +259,9 @@ class PoseAnalyser:
         frame_index: int,
         timestamp_sec: float,
         ball_seed_xy: Optional[Tuple[float, float]] = None,
+        person_seed_xy: Optional[Tuple[float, float]] = None,
     ) -> Optional[PoseFrameMetrics]:
-        """Run YOLOv8n-Pose on one frame and extract the kicker nearest `ball_seed_xy`."""
+        """Run YOLOv8n-Pose on one frame and extract the selected kicker."""
         results = self.model.predict(
             source=frame_bgr,
             imgsz=self.imgsz,
@@ -266,6 +290,7 @@ class PoseAnalyser:
             boxes_xyxy=boxes_xyxy,
             ball_seed_xy=ball_seed_xy,
             conf_threshold=self.conf_threshold,
+            person_seed_xy=person_seed_xy,
         )
         xy = xy_all[best_idx].astype(np.float64, copy=True)
         conf = conf_all[best_idx].astype(np.float64, copy=True)

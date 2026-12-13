@@ -147,6 +147,8 @@ class GoalCalibrationData:
     post2_top_norm: Point2D
     ref_frame_size: Tuple[int, int]
     goal_height_m: Optional[float] = None
+    post1_length_m: Optional[float] = None
+    post2_length_m: Optional[float] = None
 
     def get_posts_px(
         self, frame_w: Optional[int] = None, frame_h: Optional[int] = None
@@ -273,6 +275,8 @@ class GoalCalibrationData:
             "post1_tilt_deg": round(p1_tilt, 1),
             "post2_tilt_deg": round(p2_tilt, 1),
             "goal_height_m": round(self.goal_height_m, 3) if self.goal_height_m else None,
+            "post1_length_m": round(self.post1_length_m, 3) if self.post1_length_m else None,
+            "post2_length_m": round(self.post2_length_m, 3) if self.post2_length_m else None,
         }
 
     def to_summary_dict(
@@ -302,6 +306,8 @@ def build_goal_calibration_from_points(
     frame_width: int,
     frame_height: int,
     goal_height_m: Optional[float] = None,
+    post1_length_m: Optional[float] = None,
+    post2_length_m: Optional[float] = None,
 ) -> Tuple[Optional[GoalCalibrationData], str]:
     """Construct and validate GoalCalibrationData from 4 operator-clicked pixels."""
     if frame_width <= 0 or frame_height <= 0:
@@ -311,9 +317,17 @@ def build_goal_calibration_from_points(
     p1_bot, p1_top = (post1_pt_a, post1_pt_b) if post1_pt_a[1] >= post1_pt_b[1] else (post1_pt_b, post1_pt_a)
     p2_bot, p2_top = (post2_pt_a, post2_pt_b) if post2_pt_a[1] >= post2_pt_b[1] else (post2_pt_b, post2_pt_a)
 
-    gh = float(goal_height_m) if (goal_height_m is not None and float(goal_height_m) > 0.0) else None
+    p1_len = float(post1_length_m) if (post1_length_m is not None and float(post1_length_m) > 0.0) else None
+    p2_len = float(post2_length_m) if (post2_length_m is not None and float(post2_length_m) > 0.0) else None
+
     if goal_height_m is not None and float(goal_height_m) <= 0.0:
         return None, "Optional goal height must be greater than 0 m (or leave blank)."
+    if goal_height_m is not None and float(goal_height_m) > 0.0:
+        gh: Optional[float] = float(goal_height_m)
+    elif p1_len is not None and p2_len is not None:
+        gh = 0.5 * (p1_len + p2_len)
+    else:
+        gh = p1_len if p1_len is not None else p2_len
 
     w, h = float(frame_width), float(frame_height)
     cal = GoalCalibrationData(
@@ -323,6 +337,8 @@ def build_goal_calibration_from_points(
         post2_top_norm=(float(p2_top[0]) / w, float(p2_top[1]) / h),
         ref_frame_size=(int(frame_width), int(frame_height)),
         goal_height_m=gh,
+        post1_length_m=p1_len,
+        post2_length_m=p2_len,
     )
     ok, msg = cal.validate(frame_width, frame_height)
     if not ok:

@@ -1,4 +1,4 @@
-import { FilesetResolver, PoseLandmarker } from '@mediapipe/tasks-vision';
+﻿import { FilesetResolver, PoseLandmarker } from '@mediapipe/tasks-vision';
 import type {
   AnalysisReport,
   BallDetection,
@@ -7,6 +7,8 @@ import type {
   FrameRecord,
   GoalCalibrationData,
   JointPoint,
+  PersonSeed,
+  Point2D,
   PoseFrameData,
   SkeletonJoints,
 } from '../types/analysis';
@@ -38,7 +40,7 @@ async function getPoseModel(
         modelAssetPath: POSE_MODEL_URL,
       },
       runningMode: 'IMAGE',
-      numPoses: 1,
+      numPoses: 3,
       minPoseDetectionConfidence: 0.45,
       minPosePresenceConfidence: 0.45,
       minTrackingConfidence: 0.45,
@@ -94,11 +96,59 @@ function toJoint(
 export interface RunAnalysisOptions {
   videoUrl: string;
   ballSeed: BallSeed;
+  personSeed?: PersonSeed | null;
   calibration: CalibrationData | null;
   goalCalibration?: GoalCalibrationData | null;
   sampleFps?: number;
   keypointConfThreshold?: number;
   onProgress?: (progress: { current: number; total: number; message: string }) => void;
+}
+
+type RawLandmark = { x: number; y: number; visibility?: number };
+
+function selectKickerPose(
+  landmarksList: RawLandmark[][],
+  targetXY: Point2D | null,
+  width: number,
+  height: number
+): { lm: RawLandmark[]; center: Point2D | null } {
+  if (landmarksList.length === 1 || !targetXY) {
+    const lm = landmarksList[0];
+    return { lm, center: estimateTorsoCenter(lm, width, height) };
+  }
+
+  let bestIdx = 0;
+  let bestDist = Infinity;
+  const keyIndices = [11, 12, 23, 24, 25, 26, 27, 28, 0];
+
+  for (let i = 0; i < landmarksList.length; i++) {
+    const lm = landmarksList[i];
+    let minD = Infinity;
+    for (const k of keyIndices) {
+      const pt = lm[k];
+      if (!pt) continue;
+      const d = Math.hypot(pt.x * width - targetXY.x, pt.y * height - targetXY.y);
+      if (d < minD) minD = d;
+    }
+    if (minD < bestDist) {
+      bestDist = minD;
+      bestIdx = i;
+    }
+  }
+  const chosen = landmarksList[bestIdx];
+  return { lm: chosen, center: estimateTorsoCenter(chosen, width, height) };
+}
+
+function estimateTorsoCenter(
+  lm: RawLandmark[],
+  width: number,
+  height: number
+): Point2D | null {
+  const pts = [lm[11], lm[12], lm[23], lm[24]].filter(Boolean);
+  if (pts.length === 0) return null;
+  const sx = pts.reduce((acc, p) => acc + p.x * width, 0) / pts.length;
+  const sy = pts.reduce((acc, p) => acc + p.y * height, 0) / pts.length;
+  return { x: sx, y: sy };
 }
 
 export async function runBrowserPenaltyAnalysis(
@@ -107,6 +157,7 @@ export async function runBrowserPenaltyAnalysis(
   const {
     videoUrl,
     ballSeed,
+    personSeed = null,
     calibration,
     goalCalibration = null,
     sampleFps = 15,
@@ -166,6 +217,16 @@ export async function runBrowserPenaltyAnalysis(
   const rawBalls: BallDetection[] = [];
   const rawPoses: PoseFrameData[] = [];
   const frames: FrameRecord[] = [];
+  let trackedPersonTarget: Point2D | null = personSeed
+    ? {
+        x:
+          personSeed.point.x *
+          (personSeed.frameWidth > 0 ? width / personSeed.frameWidth : 1),
+        y:
+          personSeed.point.y *
+          (personSeed.frameHeight > 0 ? height / personSeed.frameHeight : 1),
+      }
+    : null;
 
   for (let i = 0; i < timestamps.length; i++) {
     const tSec = timestamps[i];
@@ -185,11 +246,19 @@ export async function runBrowserPenaltyAnalysis(
       rawBalls.push(ballDet);
     }
 
-    // 2. Single-player pose estimation
+    // 2. Selected-person pose estimation
     let poseData: PoseFrameData | null = null;
     const poseRes = poseLandmarker.detect(canvas);
     if (poseRes.landmarks && poseRes.landmarks.length > 0) {
-      const lm = poseRes.landmarks[0];
+      const { lm, center } = selectKickerPose(
+        poseRes.landmarks,
+        trackedPersonTarget,
+        width,
+        height
+      );
+      if (trackedPersonTarget && center) {
+        trackedPersonTarget = center;
+      }
       const joints: SkeletonJoints = {
         leftShoulder: toJoint(lm[11], width, height),
         rightShoulder: toJoint(lm[12], width, height),
@@ -229,7 +298,15 @@ export async function runBrowserPenaltyAnalysis(
   const ballSummary = computeBallKinematics(rawBalls, width, height, frames.length);
   const poseSummary = summarisePoseSequence(rawPoses, frames.length, keypointConfThreshold);
   const scorecard = computePerformanceScorecard(poseSummary, ballSummary, calibration);
-  const goalDetection = detectGoalCrossing(rawBalls, goalCalibration, width, height, ballSeed);
+  const goalDetection = detectGoalCrossing({
+    detections: rawBalls,
+    goalCal: goalCalibration,
+    frameWidth: width,
+    frameHeight: height,
+    ballSeedXY: ballSeed.point,
+    ballSeedRadiusPx: ballSeed.radiusPx,
+    ballSeedFrameSize: [ballSeed.frameWidth, ballSeed.frameHeight],
+  });
 
   return {
     width,
@@ -241,7 +318,6 @@ export async function runBrowserPenaltyAnalysis(
     ballSummary,
     poseSummary,
     scorecard,
-    goalCalibration,
     goalDetection,
   };
 }

@@ -44,6 +44,7 @@ from pose_analyser import (
     summarise_pose_sequence,
 )
 from scoring import PerformanceScorecard, compute_performance_scorecard
+from session_state import PersonSeed
 
 
 ProgressCallback = Callable[[float, str], None]
@@ -491,6 +492,7 @@ def analyse_penalty_video(
     timestamps_path: Optional[Path] = None,
     progress_cb: Optional[ProgressCallback] = None,
     goal_calibration: Optional[GoalCalibrationData] = None,
+    person_seed: Optional[PersonSeed] = None,
 ) -> PenaltyAnalysisReport:
     """Run full single-kick analysis (kick-window pose + optional 3 annotated JPEG snapshots)."""
 
@@ -573,6 +575,7 @@ def analyse_penalty_video(
     )
     raw_pose_frames: List[PoseFrameMetrics] = []
     pose_done = 0
+    scaled_person_xy = person_seed.scaled_xy(width, height) if person_seed is not None else None
     for idx, t_sec, frame, _, _, _ in _iter_video_frames(
         video_path,
         timestamps_sec,
@@ -580,7 +583,13 @@ def analyse_penalty_video(
         start_frame=win_start,
         end_frame=win_end,
     ):
-        pf = pose_analyser.detect_frame(frame, idx, t_sec, ball_seed_xy=tracker.lock_pos)
+        pf = pose_analyser.detect_frame(
+            frame,
+            idx,
+            t_sec,
+            ball_seed_xy=tracker.lock_pos,
+            person_seed_xy=scaled_person_xy,
+        )
         if pf is not None:
             raw_pose_frames.append(pf)
         pose_done += 1

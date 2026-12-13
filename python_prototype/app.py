@@ -38,6 +38,7 @@ from config import AnalyserConfig
 from goal_detector import GoalCalibrationData, build_goal_calibration_from_points
 from pose_analyser import IMPACT_FOOT_ANGLE_NOTE
 from preflight import format_preflight_markdown, print_preflight_report, run_preflight_checks
+from session_state import PersonSeed, validate_and_build_session_calibration
 from video_processor import analyse_penalty_video
 
 
@@ -144,37 +145,53 @@ def _draw_ball_seed(image_rgb: Optional[np.ndarray], seed: Optional[BallSeed]) -
     return canvas
 
 
-GOAL_HANDLE_CHOICES = [
-    "Auto (next / nearest point)",
-    "Post 1 — Boundary 1",
-    "Post 1 — Boundary 2",
-    "Post 2 — Boundary 1",
-    "Post 2 — Boundary 2",
-]
-GOAL_HANDLE_KEYS = ["p1_a", "p1_b", "p2_a", "p2_b"]
-GOAL_HANDLE_LABELS = {
-    "p1_a": "Post 1 — Boundary 1",
-    "p1_b": "Post 1 — Boundary 2",
-    "p2_a": "Post 2 — Boundary 1",
-    "p2_b": "Post 2 — Boundary 2",
-}
+def _draw_person_seed(image_rgb: Optional[np.ndarray], person_seed: Optional[PersonSeed]) -> Optional[np.ndarray]:
+    """Amber target marker showing the selected person (kicker) on the gridded camera frame."""
+    if image_rgb is None or person_seed is None:
+        return image_rgb
+    canvas = image_rgb.copy()
+    h, w = canvas.shape[:2]
+    px, py = person_seed.scaled_xy(w, h)
+    cx, cy = int(round(px)), int(round(py))
+    cv2.circle(canvas, (cx, cy), 18, (245, 158, 11), 2, cv2.LINE_AA)
+    cv2.drawMarker(canvas, (cx, cy), (245, 158, 11), cv2.MARKER_CROSS, 14, 2, cv2.LINE_AA)
+    cv2.putText(
+        canvas,
+        "PERSON",
+        (cx + 22, max(22, cy - 6)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6,
+        (245, 158, 11),
+        2,
+        cv2.LINE_AA,
+    )
+    return canvas
+
+
+def _empty_goalposts() -> Dict[str, List[Tuple[float, float]]]:
+    return {"post1": [], "post2": []}
 
 
 def _draw_goal_overlay(
     image_rgb: Optional[np.ndarray],
-    goal_points_norm: Optional[Dict[str, Tuple[float, float]]],
+    goal_posts_norm: Optional[Dict[str, List[Tuple[float, float]]]],
     goal_cal: Optional[GoalCalibrationData] = None,
 ) -> Optional[np.ndarray]:
-    """Draw operator-selected goalpost boundaries & perspective quad on the preview frame."""
-    if image_rgb is None or not goal_points_norm:
+    """Draw the 2 operator-selected goalposts & perspective goal mouth on the preview frame."""
+    if image_rgb is None or not goal_posts_norm:
         return image_rgb
+    p1_list = goal_posts_norm.get("post1") or []
+    p2_list = goal_posts_norm.get("post2") or []
+    if not p1_list and not p2_list and goal_cal is None:
+        return image_rgb
+
     canvas = image_rgb.copy()
     h, w = canvas.shape[:2]
 
     def _to_px(norm_pt: Tuple[float, float]) -> Tuple[int, int]:
         return (int(round(norm_pt[0] * w)), int(round(norm_pt[1] * h)))
 
-    # Draw calibrated perspective quad first if valid
+    # Draw calibrated perspective goal mouth first if valid
     if goal_cal is not None and goal_cal.validate(w, h)[0]:
         lb, lt, rt, rb = goal_cal.get_canonical_quad_px(w, h)
         pts_poly = np.array(
@@ -189,79 +206,90 @@ def _draw_goal_overlay(
         tint = canvas.copy()
         cv2.fillPoly(tint, [pts_poly], (14, 165, 233))
         cv2.addWeighted(tint, 0.16, canvas, 0.84, 0, canvas)
-        # Crossbar (top) and posts in bright cyan-blue (RGB), ground goal-line in amber-gold (RGB)
-        cv2.line(canvas, tuple(pts_poly[0]), tuple(pts_poly[1]), (14, 165, 233), 2, cv2.LINE_AA)
-        cv2.line(canvas, tuple(pts_poly[3]), tuple(pts_poly[2]), (14, 165, 233), 2, cv2.LINE_AA)
+        # Posts and crossbar in cyan-blue (RGB), ground goal-line in amber-gold (RGB)
+        cv2.line(canvas, tuple(pts_poly[0]), tuple(pts_poly[1]), (14, 165, 233), 3, cv2.LINE_AA)
+        cv2.line(canvas, tuple(pts_poly[3]), tuple(pts_poly[2]), (14, 165, 233), 3, cv2.LINE_AA)
         cv2.line(canvas, tuple(pts_poly[1]), tuple(pts_poly[2]), (14, 165, 233), 2, cv2.LINE_AA)
-        cv2.line(canvas, tuple(pts_poly[0]), tuple(pts_poly[3]), (245, 158, 11), 2, cv2.LINE_AA)
+        cv2.line(canvas, tuple(pts_poly[0]), tuple(pts_poly[3]), (245, 158, 11), 3, cv2.LINE_AA)
     else:
-        # Draw partial posts while operator is still clicking
-        if "p1_a" in goal_points_norm and "p1_b" in goal_points_norm:
-            cv2.line(canvas, _to_px(goal_points_norm["p1_a"]), _to_px(goal_points_norm["p1_b"]), (14, 165, 233), 2, cv2.LINE_AA)
-        if "p2_a" in goal_points_norm and "p2_b" in goal_points_norm:
-            cv2.line(canvas, _to_px(goal_points_norm["p2_a"]), _to_px(goal_points_norm["p2_b"]), (14, 165, 233), 2, cv2.LINE_AA)
+        if len(p1_list) == 2:
+            cv2.line(canvas, _to_px(p1_list[0]), _to_px(p1_list[1]), (14, 165, 233), 3, cv2.LINE_AA)
+        if len(p2_list) == 2:
+            cv2.line(canvas, _to_px(p2_list[0]), _to_px(p2_list[1]), (14, 165, 233), 3, cv2.LINE_AA)
 
-    short_tags = {"p1_a": "P1-A", "p1_b": "P1-B", "p2_a": "P2-A", "p2_b": "P2-B"}
-    for key in GOAL_HANDLE_KEYS:
-        if key not in goal_points_norm:
+    for label, pts_list in [("Post 1", p1_list), ("Post 2", p2_list)]:
+        if not pts_list:
             continue
-        pt = _to_px(goal_points_norm[key])
-        cv2.circle(canvas, pt, 6, (14, 165, 233), -1)
-        cv2.circle(canvas, pt, 8, (255, 255, 255), 1)
-        cv2.putText(
-            canvas,
-            short_tags[key],
-            (pt[0] + 9, pt[1] - 6),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.52,
-            (255, 255, 255),
-            2,
-            cv2.LINE_AA,
-        )
-        cv2.putText(
-            canvas,
-            short_tags[key],
-            (pt[0] + 9, pt[1] - 6),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.52,
-            (14, 165, 233),
-            1,
-            cv2.LINE_AA,
-        )
+        px_pts = [_to_px(pt) for pt in pts_list]
+        for pt in px_pts:
+            cv2.circle(canvas, pt, 5, (14, 165, 233), -1)
+            cv2.circle(canvas, pt, 7, (255, 255, 255), 1)
+        # Label each goalpost cleanly near its top-most clicked endpoint
+        anchor = min(px_pts, key=lambda p: p[1])
+        tx = min(w - 64, anchor[0] + 9)
+        ty = max(20, anchor[1] - 8)
+        cv2.putText(canvas, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.putText(canvas, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (14, 165, 233), 1, cv2.LINE_AA)
+
     return canvas
 
 
-def _evaluate_goal_points(
-    goal_points_norm: Optional[Dict[str, Tuple[float, float]]],
+def _evaluate_goal_posts(
+    goal_posts_norm: Optional[Dict[str, List[Tuple[float, float]]]],
     base_img: Optional[np.ndarray],
-    goal_height_m: Optional[float],
+    post1_length_m: Optional[float],
+    post2_length_m: Optional[float],
 ) -> Tuple[Optional[GoalCalibrationData], str]:
-    pts = goal_points_norm or {}
-    missing = [GOAL_HANDLE_LABELS[k] for k in GOAL_HANDLE_KEYS if k not in pts]
-    if missing:
-        done = 4 - len(missing)
-        return None, f"Goalpost points selected: {done}/4. Next: click {missing[0]}."
+    posts = goal_posts_norm or _empty_goalposts()
+    p1_list = posts.get("post1") or []
+    p2_list = posts.get("post2") or []
+
+    if post1_length_m is not None and float(post1_length_m) <= 0.0:
+        return None, "Post 1 length must be > 0 m."
+    if post2_length_m is not None and float(post2_length_m) <= 0.0:
+        return None, "Post 2 length must be > 0 m."
+
+    if len(p1_list) < 2 or len(p2_list) < 2:
+        if len(p1_list) == 0 and len(p2_list) == 0:
+            return None, "Goalposts not set yet. Select 'Goalpost 1' and click its bottom and top, then 'Goalpost 2'."
+        return (
+            None,
+            f"Post 1: {len(p1_list)}/2 pts · Post 2: {len(p2_list)}/2 pts. "
+            f"Click the bottom and top of both goalposts to complete calibration.",
+        )
 
     if base_img is not None:
         h, w = base_img.shape[:2]
     else:
         w, h = CONFIG.record_width, CONFIG.record_height
 
-    p1_a = (pts["p1_a"][0] * w, pts["p1_a"][1] * h)
-    p1_b = (pts["p1_b"][0] * w, pts["p1_b"][1] * h)
-    p2_a = (pts["p2_a"][0] * w, pts["p2_a"][1] * h)
-    p2_b = (pts["p2_b"][0] * w, pts["p2_b"][1] * h)
+    p1_a = (p1_list[0][0] * w, p1_list[0][1] * h)
+    p1_b = (p1_list[1][0] * w, p1_list[1][1] * h)
+    p2_a = (p2_list[0][0] * w, p2_list[0][1] * h)
+    p2_b = (p2_list[1][0] * w, p2_list[1][1] * h)
 
     cal, msg = build_goal_calibration_from_points(
-        p1_a, p1_b, p2_a, p2_b, w, h, goal_height_m=goal_height_m
+        p1_a,
+        p1_b,
+        p2_a,
+        p2_b,
+        w,
+        h,
+        post1_length_m=post1_length_m,
+        post2_length_m=post2_length_m,
     )
     if cal is None:
-        return None, f"Invalid goalpost selection: {msg} Adjust points to fix."
+        return None, f"Invalid goalpost selection: {msg} Re-click either goalpost to fix."
 
     geom = cal.post_geometry_summary(w, h)
-    gh_txt = f" | Goal height: {cal.goal_height_m:.2f} m" if cal.goal_height_m else " | Goal height: not set (optional)"
+    len_parts: List[str] = []
+    if cal.post1_length_m is not None:
+        len_parts.append(f"P1 {cal.post1_length_m:.2f} m")
+    if cal.post2_length_m is not None:
+        len_parts.append(f"P2 {cal.post2_length_m:.2f} m")
+    gh_txt = f" | {' / '.join(len_parts)}" if len_parts else " | Post lengths not set"
     status = (
-        f"Goal calibrated (perspective-aware): Post 1={geom['post1_height_px']} px (tilt {geom['post1_tilt_deg']} deg), "
+        f"2 Goalposts calibrated: Post 1={geom['post1_height_px']} px (tilt {geom['post1_tilt_deg']} deg), "
         f"Post 2={geom['post2_height_px']} px (tilt {geom['post2_tilt_deg']} deg), "
         f"height ratio={geom['perspective_height_ratio']}x{gh_txt}."
     )
@@ -272,13 +300,15 @@ def _render_gridded_frame(
     base_img: Optional[np.ndarray],
     seed: Optional[BallSeed],
     points: List[Tuple[float, float]],
-    goal_points_norm: Optional[Dict[str, Tuple[float, float]]] = None,
+    goal_posts_norm: Optional[Dict[str, List[Tuple[float, float]]]] = None,
     goal_cal: Optional[GoalCalibrationData] = None,
+    person_seed: Optional[PersonSeed] = None,
 ) -> Optional[np.ndarray]:
     if base_img is None:
         return None
     gridded = _draw_grid_overlay(base_img)
-    gridded = _draw_goal_overlay(gridded, goal_points_norm, goal_cal)
+    gridded = _draw_goal_overlay(gridded, goal_posts_norm, goal_cal)
+    gridded = _draw_person_seed(gridded, person_seed)
     gridded = _draw_ball_seed(gridded, seed)
     if points:
         gridded = _draw_calibration_overlay(gridded, points)
@@ -308,9 +338,10 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
         cal_points_state = gr.State(value=[])
         calibration_state = gr.State(value=None)
         ball_seed_state = gr.State(value=None)
-        goal_points_state = gr.State(value={})
+        person_seed_state = gr.State(value=None)
+        goal_posts_state = gr.State(value=_empty_goalposts())
         goal_calibration_state = gr.State(value=None)
-        goal_last_key_state = gr.State(value=None)
+        session_active_state = gr.State(value=False)
 
         with gr.Row():
             with gr.Column(scale=1):
@@ -339,56 +370,62 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                     interactive=False,
                 )
 
-                gr.Markdown("### 2. Ball, Goalpost & Scale Setup on Gridded Frame")
+                gr.Markdown("### 2. Session & Individual Calibration")
                 gr.Markdown(
-                    "1) Keep **Click mode** on *Select ball* and click the football. "
-                    "2) Switch to *Calibrate goal* and click both boundaries (bottom & top) of **Post 1** and **Post 2** (4 points total). "
-                    "3) Optionally use *Calibrate length* for physical km/h."
+                    "**Session Setup (fixed throughout session):** select *Calibrate length* (Reference Object + Known Length) and *Goalpost 1* / *Goalpost 2* + Post 1 & Post 2 lengths, then click **Start Session**.  \n"
+                    "**Individual Calibration (per person):** select *Select person* and *Select ball* before each kick."
+                )
+                with gr.Row():
+                    start_session_btn = gr.Button("Start Session", variant="primary")
+                    end_session_btn = gr.Button("End Session")
+                session_status = gr.Textbox(
+                    label="Session Status",
+                    value="Session setup: select Reference Object, enter Known Length, Post 1 Length, and Post 2 Length, then click Start Session.",
+                    interactive=False,
+                    lines=2,
                 )
                 click_mode = gr.Radio(
-                    choices=["Select ball", "Calibrate goal", "Calibrate length"],
-                    value="Select ball",
+                    choices=["Select person", "Select ball", "Goalpost 1", "Goalpost 2", "Calibrate length"],
+                    value="Calibrate length",
                     label="Click mode",
                 )
                 cal_image = gr.Image(
-                    label="Gridded Camera Frame (click ball, goalposts, or length points)",
+                    label="Gridded Camera Frame (click person, ball, Goalpost 1, Goalpost 2, or reference points)",
                     interactive=False,
                 )
-                with gr.Accordion("Goalpost Calibration & Adjustment (4 boundary points)", open=True):
+                with gr.Accordion("2-Goalpost Calibration (Post 1 & Post 2)", open=True):
                     with gr.Row():
-                        goal_handle_dropdown = gr.Dropdown(
-                            choices=GOAL_HANDLE_CHOICES,
-                            value=GOAL_HANDLE_CHOICES[0],
-                            label="Point to place / adjust on click",
-                        )
-                        goal_height_input = gr.Number(
-                            label="Goal Height (m, optional)",
+                        post1_len_input = gr.Number(
+                            label="Post 1 Length (m)",
                             value=None,
                             precision=3,
-                            placeholder="Leave blank if unknown",
+                            placeholder="e.g. 2.44",
+                        )
+                        post2_len_input = gr.Number(
+                            label="Post 2 Length (m)",
+                            value=None,
+                            precision=3,
+                            placeholder="e.g. 2.44",
                         )
                     with gr.Row():
-                        nudge_left_btn = gr.Button("◀ 3px")
-                        nudge_right_btn = gr.Button("▶ 3px")
-                        nudge_up_btn = gr.Button("▲ 3px")
-                        nudge_down_btn = gr.Button("▼ 3px")
-                        undo_goal_btn = gr.Button("Undo Goal Point")
-                        clear_goal_btn = gr.Button("Clear Goal")
+                        clear_post1_btn = gr.Button("Clear Post 1")
+                        clear_post2_btn = gr.Button("Clear Post 2")
+                        clear_goal_btn = gr.Button("Clear Both Posts")
                     goal_cal_status = gr.Textbox(
                         label="Goalpost Calibration Status",
-                        value="Goalposts not calibrated yet (select 4 post boundary points in 'Calibrate goal' mode).",
+                        value="Goalposts not set yet. Select 'Goalpost 1' and click its bottom and top, then 'Goalpost 2'.",
                         interactive=False,
                         lines=2,
                     )
                 with gr.Row():
                     known_len_input = gr.Number(
-                        label="Known Physical Length (metres)",
+                        label="Known Reference Object Length (metres)",
                         value=None,
                         precision=3,
                         placeholder="e.g. 2.44",
                     )
                     ref_label_input = gr.Textbox(
-                        label="Reference Object Label",
+                        label="Reference Object",
                         value="",
                         placeholder="e.g. Goalpost height or 1m floor strip",
                     )
@@ -419,7 +456,7 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                     )
                 with gr.Row():
                     analyse_btn = gr.Button("Analyse Penalty Kick", variant="primary")
-                    reset_btn = gr.Button("Reset for Next Visitor")
+                    reset_btn = gr.Button("Next Person (Recalibrate Person & Ball)")
 
                 snapshots_gallery = gr.Gallery(
                     label="Key Kick Snapshots (Launch · Peak Speed · Window End)",
@@ -439,7 +476,14 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
             )
             return f"Working cameras found: {summary}"
 
-        def on_test_camera(raw_src: str, seed: Optional[BallSeed], goal_pts, goal_cal):
+        def on_test_camera(
+            raw_src: str,
+            points: List[Tuple[float, float]],
+            seed: Optional[BallSeed],
+            goal_pts,
+            goal_cal,
+            person_seed: Optional[PersonSeed],
+        ):
             res = test_camera_source(
                 parse_camera_source(raw_src),
                 width=CONFIG.record_width,
@@ -454,12 +498,12 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                 return (
                     None,
                     None,
-                    [],
+                    points,
                     f"{res['error']}. Check the cable / phone app and the camera source, then try again.",
                     "Camera not opened.",
                 )
             frame = res["preview_frame_rgb"]
-            shown = _render_gridded_frame(frame, seed, [], goal_pts, goal_cal)
+            shown = _render_gridded_frame(frame, seed, points, goal_pts, goal_cal, person_seed)
             fps_val = res["reported_fps"]
             warn = (
                 f" WARNING: Actual FPS ({fps_val:.1f}) is below {CONFIG.min_recommended_fps:.0f} FPS — "
@@ -469,14 +513,29 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
             )
             msg = (
                 f"Camera active ({res['width']}x{res['height']}, actual reported FPS: {fps_val:.1f}). "
-                f"Click the ball on the gridded frame.{warn}{_disk_warning_suffix()}"
+                f"Configure session calibration or select Person & Ball.{warn}{_disk_warning_suffix()}"
             )
-            return frame, shown, [], msg, res.get("camera_settings_summary", "")
+            return frame, shown, points, msg, res.get("camera_settings_summary", "")
 
-        def on_start_recording(raw_src: str, seed: Optional[BallSeed]):
+        def on_start_recording(
+            raw_src: str,
+            seed: Optional[BallSeed],
+            person_seed: Optional[PersonSeed],
+            session_active: bool,
+        ):
+            if not session_active:
+                return (
+                    "Start a session first: select Reference Object, enter Known Length, Post 1 Length, and Post 2 Length, then click Start Session.",
+                    gr.update(),
+                )
+            if person_seed is None:
+                return (
+                    "Select the person first: grab a frame, switch to 'Select person', and click the kicker. (Recording not started.)",
+                    gr.update(),
+                )
             if seed is None:
                 return (
-                    "Select the ball first: grab a frame, then click the ball on the grid. (Recording not started.)",
+                    "Select the ball centre first: switch to 'Select ball' and click the ball on the grid. (Recording not started.)",
                     gr.update(),
                 )
             try:
@@ -499,11 +558,17 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                     )
                 return f"Could not start recording: {exc}", gr.update()
 
-        def on_stop_recording(seed: Optional[BallSeed], goal_pts, goal_cal):
+        def on_stop_recording(
+            points: List[Tuple[float, float]],
+            seed: Optional[BallSeed],
+            goal_pts,
+            goal_cal,
+            person_seed: Optional[PersonSeed],
+        ):
             try:
                 rec = RECORDER.stop()
                 first_rgb = _extract_first_frame_rgb(str(rec.video_path))
-                shown = _render_gridded_frame(first_rgb, seed, [], goal_pts, goal_cal)
+                shown = _render_gridded_frame(first_rgb, seed, points, goal_pts, goal_cal, person_seed)
                 fps_warn = (
                     f" WARNING: Measured FPS ({rec.measured_fps:.1f}) is below {CONFIG.min_recommended_fps:.0f} FPS."
                     if rec.low_fps_warning
@@ -520,36 +585,62 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                     str(rec.timestamps_path),
                     first_rgb,
                     shown,
-                    [],
+                    points,
                     msg,
                     format_camera_settings_summary(rec.camera_settings),
                 )
             except Exception as exc:
-                return None, None, None, None, [], f"Stop recording failed: {exc}", gr.update()
+                return None, None, None, None, points, f"Stop recording failed: {exc}", gr.update()
 
         def on_cal_image_click(
             evt: gr.SelectData,
             base_img,
             points: List[Tuple[float, float]],
             seed: Optional[BallSeed],
+            person_seed: Optional[PersonSeed],
             mode: str,
-            goal_pts: Optional[Dict[str, Tuple[float, float]]],
+            goal_posts: Optional[Dict[str, List[Tuple[float, float]]]],
             goal_cal: Optional[GoalCalibrationData],
-            goal_handle: str,
-            goal_height_m: Optional[float],
-            last_goal_key: Optional[str],
+            post1_len_m: Optional[float],
+            post2_len_m: Optional[float],
+            session_active: bool,
         ):
+            posts_copy = {
+                "post1": list((goal_posts or {}).get("post1") or []),
+                "post2": list((goal_posts or {}).get("post2") or []),
+            }
             if base_img is None:
                 return (
                     gr.update(),
                     points,
                     seed,
+                    person_seed,
                     "Grab a camera frame first (Test Camera & Grab Frame).",
                     gr.update(),
-                    goal_pts or {},
+                    posts_copy,
                     goal_cal,
-                    last_goal_key,
                     gr.update(),
+                    gr.update(),
+                )
+
+            if mode == "Select person":
+                fh, fw = base_img.shape[:2]
+                click_x = max(0.0, min(float(fw - 1), float(evt.index[0])))
+                click_y = max(0.0, min(float(fh - 1), float(evt.index[1])))
+                new_person = PersonSeed(point_xy=(click_x, click_y), frame_size=(fw, fh))
+                shown = _render_gridded_frame(base_img, seed, points, posts_copy, goal_cal, new_person)
+                next_mode = "Select ball" if seed is None else gr.update()
+                return (
+                    shown,
+                    points,
+                    seed,
+                    new_person,
+                    f"Person selected at ({click_x:.0f}, {click_y:.0f}).",
+                    gr.update(),
+                    posts_copy,
+                    goal_cal,
+                    gr.update(),
+                    next_mode,
                 )
 
             if mode == "Select ball":
@@ -559,149 +650,237 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                     (float(evt.index[0]), float(evt.index[1])),
                 )
                 if new_seed is None:
-                    return gr.update(), points, seed, msg, gr.update(), goal_pts or {}, goal_cal, last_goal_key, gr.update()
-                shown = _render_gridded_frame(base_img, new_seed, points, goal_pts, goal_cal)
-                return shown, points, new_seed, msg, gr.update(), goal_pts or {}, goal_cal, last_goal_key, gr.update()
+                    return gr.update(), points, seed, person_seed, msg, gr.update(), posts_copy, goal_cal, gr.update(), gr.update()
+                shown = _render_gridded_frame(base_img, new_seed, points, posts_copy, goal_cal, person_seed)
+                return shown, points, new_seed, person_seed, msg, gr.update(), posts_copy, goal_cal, gr.update(), gr.update()
 
-            if mode == "Calibrate goal":
+            if session_active:
+                return (
+                    gr.update(),
+                    points,
+                    seed,
+                    person_seed,
+                    "Session calibration is locked while a session is active. Use 'Select person' or 'Select ball', or click End Session.",
+                    gr.update(),
+                    posts_copy,
+                    goal_cal,
+                    gr.update(),
+                    gr.update(),
+                )
+
+            if mode in ("Goalpost 1", "Goalpost 2"):
                 fh, fw = base_img.shape[:2]
                 click_x = max(0.0, min(float(fw - 1), float(evt.index[0])))
                 click_y = max(0.0, min(float(fh - 1), float(evt.index[1])))
-                updated_goal = dict(goal_pts or {})
+                post_key = "post1" if mode == "Goalpost 1" else "post2"
 
-                if goal_handle == GOAL_HANDLE_CHOICES[0]:
-                    missing = [k for k in GOAL_HANDLE_KEYS if k not in updated_goal]
-                    if missing:
-                        target_key = missing[0]
-                    else:
-                        # Adjust the closest existing boundary corner to the operator's click
-                        target_key = min(
-                            GOAL_HANDLE_KEYS,
-                            key=lambda k: (
-                                (updated_goal[k][0] * fw - click_x) ** 2
-                                + (updated_goal[k][1] * fh - click_y) ** 2
-                            ),
-                        )
-                else:
-                    idx = GOAL_HANDLE_CHOICES.index(goal_handle) - 1
-                    target_key = GOAL_HANDLE_KEYS[max(0, min(3, idx))]
+                if len(posts_copy[post_key]) >= 2:
+                    posts_copy[post_key] = []
+                posts_copy[post_key].append((click_x / float(fw), click_y / float(fh)))
 
-                updated_goal[target_key] = (click_x / float(fw), click_y / float(fh))
-                new_goal_cal, goal_msg = _evaluate_goal_points(updated_goal, base_img, goal_height_m)
-                shown = _render_gridded_frame(base_img, seed, points, updated_goal, new_goal_cal)
+                new_goal_cal, goal_msg = _evaluate_goal_posts(posts_copy, base_img, post1_len_m, post2_len_m)
+                shown = _render_gridded_frame(base_img, seed, points, posts_copy, new_goal_cal, person_seed)
+
+                next_mode = (
+                    "Goalpost 2"
+                    if (post_key == "post1" and len(posts_copy["post1"]) == 2 and len(posts_copy["post2"]) == 0)
+                    else gr.update()
+                )
                 return (
                     shown,
                     points,
                     seed,
-                    f"Updated {GOAL_HANDLE_LABELS[target_key]} at ({click_x:.0f}, {click_y:.0f}).",
+                    person_seed,
+                    f"{mode} point {len(posts_copy[post_key])}/2 set at ({click_x:.0f}, {click_y:.0f}).",
                     gr.update(),
-                    updated_goal,
+                    posts_copy,
                     new_goal_cal,
-                    target_key,
                     goal_msg,
+                    next_mode,
                 )
 
             updated = list(points)
             if len(updated) >= 2:
                 updated = []
             updated.append((float(evt.index[0]), float(evt.index[1])))
-            annotated = _render_gridded_frame(base_img, seed, updated, goal_pts, goal_cal)
+            annotated = _render_gridded_frame(base_img, seed, updated, posts_copy, goal_cal, person_seed)
             if len(updated) == 1:
                 status = f"Point 1 set at ({updated[0][0]:.0f}, {updated[0][1]:.0f}). Click Point 2."
             else:
                 dx = updated[1][0] - updated[0][0]
                 dy = updated[1][1] - updated[0][1]
                 dist_px = (dx * dx + dy * dy) ** 0.5
-                status = f"Two points selected ({dist_px:.1f} px). Enter known metres and click Apply Calibration."
-            return annotated, updated, seed, gr.update(), status, goal_pts or {}, goal_cal, last_goal_key, gr.update()
+                status = f"Two points selected ({dist_px:.1f} px). Enter Known Length & Post 1/2 Lengths, then Start Session."
+            return annotated, updated, seed, person_seed, gr.update(), status, posts_copy, goal_cal, gr.update(), gr.update()
 
-        def _nudge_goal_point(
-            dx_px: float,
-            dy_px: float,
+        def on_start_session(
             base_img,
             points: List[Tuple[float, float]],
+            ref_label: str,
+            known_m: Optional[float],
+            post1_len_m: Optional[float],
+            post2_len_m: Optional[float],
+            goal_posts: Optional[Dict[str, List[Tuple[float, float]]]],
             seed: Optional[BallSeed],
-            goal_pts: Optional[Dict[str, Tuple[float, float]]],
-            goal_handle: str,
-            goal_height_m: Optional[float],
-            last_goal_key: Optional[str],
+            person_seed: Optional[PersonSeed],
         ):
-            if base_img is None or not goal_pts:
-                return gr.update(), goal_pts or {}, None, last_goal_key, "Select goalpost points on the frame first."
-            fh, fw = base_img.shape[:2]
-            updated_goal = dict(goal_pts)
-            if goal_handle == GOAL_HANDLE_CHOICES[0]:
-                target_key = last_goal_key if (last_goal_key in updated_goal) else None
-                if target_key is None:
-                    set_keys = [k for k in GOAL_HANDLE_KEYS if k in updated_goal]
-                    target_key = set_keys[-1] if set_keys else None
+            if base_img is not None:
+                fh, fw = base_img.shape[:2]
             else:
-                idx = GOAL_HANDLE_CHOICES.index(goal_handle) - 1
-                cand = GOAL_HANDLE_KEYS[max(0, min(3, idx))]
-                target_key = cand if cand in updated_goal else None
+                fw, fh = CONFIG.record_width, CONFIG.record_height
 
-            if target_key is None:
-                return gr.update(), updated_goal, None, last_goal_key, "That goalpost point has not been placed yet."
+            ok, msg, cal, goal_cal = validate_and_build_session_calibration(
+                reference_label=ref_label,
+                cal_points=points,
+                known_length_m=known_m,
+                post1_length_m=post1_len_m,
+                post2_length_m=post2_len_m,
+                goal_posts=goal_posts,
+                frame_width=fw,
+                frame_height=fh,
+            )
+            if not ok:
+                return (
+                    False,
+                    None,
+                    gr.update(),
+                    gr.update(),
+                    msg,
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                )
 
-            nx, ny = updated_goal[target_key]
-            px = max(0.0, min(float(fw - 1), nx * fw + dx_px))
-            py = max(0.0, min(float(fh - 1), ny * fh + dy_px))
-            updated_goal[target_key] = (px / float(fw), py / float(fh))
-            new_goal_cal, goal_msg = _evaluate_goal_points(updated_goal, base_img, goal_height_m)
-            shown = _render_gridded_frame(base_img, seed, points, updated_goal, new_goal_cal)
-            return shown, updated_goal, new_goal_cal, target_key, goal_msg
+            shown = _render_gridded_frame(base_img, seed, points, goal_posts, goal_cal, person_seed)
+            cal_msg = (
+                f"Locked: {cal.reference_label} ({cal.known_length_m:.3f} m / {cal.reference_length_px:.1f} px "
+                f"= {cal.pixel_to_metre_ratio:.5f} m/px)"
+            )
+            goal_msg = (
+                f"Post 1: {float(post1_len_m):.2f} m · Post 2: {float(post2_len_m):.2f} m (locked for session)"
+            )
+            session_msg = (
+                f"Session active · Ref: {cal.reference_label} ({cal.known_length_m:.2f} m) · "
+                f"Post 1: {float(post1_len_m):.2f} m · Post 2: {float(post2_len_m):.2f} m"
+            )
+            return (
+                True,
+                cal,
+                goal_cal,
+                shown,
+                session_msg,
+                cal_msg,
+                goal_msg,
+                "Select person",
+                gr.update(interactive=False),
+                gr.update(interactive=False),
+                gr.update(interactive=False),
+                gr.update(interactive=False),
+                gr.update(interactive=False),
+                gr.update(interactive=False),
+                gr.update(interactive=False),
+                gr.update(interactive=False),
+                gr.update(interactive=False),
+            )
 
-        def on_undo_goal_point(
+        def on_end_session(
+            base_img,
+            points: List[Tuple[float, float]],
+            goal_posts: Optional[Dict[str, List[Tuple[float, float]]]],
+            goal_cal: Optional[GoalCalibrationData],
+        ):
+            shown = _render_gridded_frame(base_img, None, points, goal_posts, goal_cal, None)
+            return (
+                False,
+                None,
+                None,
+                None,
+                None,
+                [],
+                "Session ended. Adjust session-level calibration if needed, then click Start Session.",
+                {},
+                shown,
+                "Session ended — session-level parameters unlocked for editing.",
+                f"Ready for new session setup.{_disk_warning_suffix()}",
+                "Calibrate length",
+                gr.update(interactive=True),
+                gr.update(interactive=True),
+                gr.update(interactive=True),
+                gr.update(interactive=True),
+                gr.update(interactive=True),
+                gr.update(interactive=True),
+                gr.update(interactive=True),
+                gr.update(interactive=True),
+                gr.update(interactive=True),
+            )
+
+        def on_clear_post(
+            post_key: str,
             base_img,
             points: List[Tuple[float, float]],
             seed: Optional[BallSeed],
-            goal_pts: Optional[Dict[str, Tuple[float, float]]],
-            goal_height_m: Optional[float],
-            last_goal_key: Optional[str],
+            person_seed: Optional[PersonSeed],
+            goal_posts: Optional[Dict[str, List[Tuple[float, float]]]],
+            post1_len_m: Optional[float],
+            post2_len_m: Optional[float],
+            session_active: bool,
         ):
-            updated_goal = dict(goal_pts or {})
-            if not updated_goal:
-                return gr.update(), {}, None, None, "Goalposts not calibrated yet (select 4 post boundary points in 'Calibrate goal' mode)."
-            remove_key = last_goal_key if (last_goal_key in updated_goal) else None
-            if remove_key is None:
-                for k in reversed(GOAL_HANDLE_KEYS):
-                    if k in updated_goal:
-                        remove_key = k
-                        break
-            if remove_key is not None:
-                updated_goal.pop(remove_key, None)
-            new_goal_cal, goal_msg = _evaluate_goal_points(updated_goal, base_img, goal_height_m)
-            shown = _render_gridded_frame(base_img, seed, points, updated_goal, new_goal_cal)
-            return shown, updated_goal, new_goal_cal, None, goal_msg
+            if session_active:
+                return gr.update(), goal_posts, gr.update(), "Session is active — Post calibration is locked."
+            posts_copy = {
+                "post1": list((goal_posts or {}).get("post1") or []),
+                "post2": list((goal_posts or {}).get("post2") or []),
+            }
+            posts_copy[post_key] = []
+            new_goal_cal, goal_msg = _evaluate_goal_posts(posts_copy, base_img, post1_len_m, post2_len_m)
+            shown = _render_gridded_frame(base_img, seed, points, posts_copy, new_goal_cal, person_seed)
+            return shown, posts_copy, new_goal_cal, goal_msg
 
         def on_clear_goal(
             base_img,
             points: List[Tuple[float, float]],
             seed: Optional[BallSeed],
+            person_seed: Optional[PersonSeed],
+            goal_posts: Optional[Dict[str, List[Tuple[float, float]]]],
+            goal_cal: Optional[GoalCalibrationData],
+            session_active: bool,
         ):
-            shown = _render_gridded_frame(base_img, seed, points, {}, None)
+            if session_active:
+                return gr.update(), goal_posts, goal_cal, "Session is active — Post calibration is locked."
+            empty = _empty_goalposts()
+            shown = _render_gridded_frame(base_img, seed, points, empty, None, person_seed)
             return (
                 shown,
-                {},
+                empty,
                 None,
-                None,
-                "Goal calibration cleared. Switch Click mode to 'Calibrate goal' to select both posts.",
+                "Goalposts cleared. Select 'Goalpost 1' and click its bottom & top, then 'Goalpost 2'.",
             )
 
-        def on_goal_height_change(
-            goal_height_m: Optional[float],
+        def on_post_lengths_change(
+            post1_len_m: Optional[float],
+            post2_len_m: Optional[float],
             base_img,
             points: List[Tuple[float, float]],
             seed: Optional[BallSeed],
-            goal_pts: Optional[Dict[str, Tuple[float, float]]],
+            person_seed: Optional[PersonSeed],
+            goal_posts: Optional[Dict[str, List[Tuple[float, float]]]],
         ):
-            if not goal_pts:
-                return gr.update(), None, "Goalposts not calibrated yet (select 4 post boundary points in 'Calibrate goal' mode)."
-            new_goal_cal, goal_msg = _evaluate_goal_points(goal_pts, base_img, goal_height_m)
-            shown = _render_gridded_frame(base_img, seed, points, goal_pts, new_goal_cal)
+            new_goal_cal, goal_msg = _evaluate_goal_posts(goal_posts, base_img, post1_len_m, post2_len_m)
+            shown = _render_gridded_frame(base_img, seed, points, goal_posts, new_goal_cal, person_seed)
             return shown, new_goal_cal, goal_msg
 
-        def on_apply_calibration(points, known_m, ref_label):
+        def on_apply_calibration(points, known_m, ref_label, session_active: bool):
+            if session_active:
+                return gr.update(), "Session is active — Reference object calibration is locked."
             if len(points) != 2:
                 return None, "Select exactly two points on the gridded camera frame first."
             cal = build_calibration_from_points(points[0], points[1], known_m, ref_label or "")
@@ -713,8 +892,19 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                 f"= {cal.pixel_to_metre_ratio:.5f} m/px. {PERSPECTIVE_LIMITATION_NOTE}",
             )
 
-        def on_clear_calibration(base_img, seed: Optional[BallSeed], goal_pts, goal_cal):
-            shown = _render_gridded_frame(base_img, seed, [], goal_pts, goal_cal)
+        def on_clear_calibration(
+            base_img,
+            points: List[Tuple[float, float]],
+            seed: Optional[BallSeed],
+            person_seed: Optional[PersonSeed],
+            goal_pts,
+            goal_cal,
+            existing_cal,
+            session_active: bool,
+        ):
+            if session_active:
+                return gr.update(), points, existing_cal, "Session is active — Reference object calibration is locked."
+            shown = _render_gridded_frame(base_img, seed, [], goal_pts, goal_cal, person_seed)
             return (
                 shown,
                 [],
@@ -730,12 +920,15 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
             stride: int,
             seed: Optional[BallSeed],
             goal_cal: Optional[GoalCalibrationData],
+            person_seed: Optional[PersonSeed],
             progress=gr.Progress(),
         ):
             if not video_path:
                 return [], "No recorded penalty video available.", {}, "Please record a kick first."
+            if person_seed is None:
+                return [], "No person selected.", {}, "Select the person on the gridded camera frame first, then analyse."
             if seed is None:
-                return [], "No ball selected.", {}, "Click the ball on the gridded camera frame first, then analyse."
+                return [], "No ball selected.", {}, "Click the ball centre on the gridded camera frame first, then analyse."
 
             cfg = AnalyserConfig(
                 pose_imgsz=int(imgsz),
@@ -750,6 +943,7 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                     timestamps_path=Path(ts_path) if ts_path else None,
                     progress_cb=lambda frac, desc: progress(frac, desc=desc),
                     goal_calibration=goal_cal,
+                    person_seed=person_seed,
                 )
             except Exception as exc:
                 return [], f"Analysis failed: {exc}", {}, f"Analysis failed: {exc}"
@@ -795,7 +989,7 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
             gd = data.get("goal_detection", {})
             gd_status = gd.get("status", "NOT_CALIBRATED")
             if gd_status == "NOT_CALIBRATED":
-                goal_md_block = "**Goal Detection:** *Goalposts not calibrated* (select 4 goalpost boundary points to enable)."
+                goal_md_block = "**Goal Detection:** *Goalposts not calibrated* (select Goalpost 1 and Goalpost 2 to enable)."
             else:
                 spot_part = f" — **{gd.get('spot_label')}**" if gd.get("spot_label") else ""
                 lim_list = gd.get("limitations") or []
@@ -831,30 +1025,56 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
             status_msg = f"Analysis complete in {data['processing_time_sec']}s ({stage_str}).{_disk_warning_suffix()}"
             return gallery_items, md, data, status_msg
 
-        def on_reset_visitor():
+        def on_next_person(
+            base_img,
+            points: List[Tuple[float, float]],
+            goal_posts: Optional[Dict[str, List[Tuple[float, float]]]],
+            goal_cal: Optional[GoalCalibrationData],
+        ):
+            """Reset ONLY individual-level calibration (Person & Ball centre) and attempt results.
+            Retains all session-level calibration (Reference Object, Known Length, Post 1 & Post 2 lengths).
+            """
+            shown = _render_gridded_frame(base_img, None, points, goal_posts, goal_cal, None)
             return (
                 None,
                 None,
+                None,
+                None,
                 [],
-                "Session reset for next visitor. Ball selection, goalpost calibration, and scale calibration kept.",
+                "Ready for next person. Session-level calibration retained — select Person and Ball centre.",
                 {},
-                f"Ready for next penalty kick.{_disk_warning_suffix()}",
+                shown,
+                "Select person",
+                f"Next person: click Person and Ball centre on the gridded frame.{_disk_warning_suffix()}",
             )
 
         scan_cam_btn.click(on_scan_cameras, outputs=[operator_status])
         test_cam_btn.click(
             on_test_camera,
-            inputs=[camera_source_input, ball_seed_state, goal_points_state, goal_calibration_state],
+            inputs=[
+                camera_source_input,
+                cal_points_state,
+                ball_seed_state,
+                goal_posts_state,
+                goal_calibration_state,
+                person_seed_state,
+            ],
             outputs=[cal_base_image_state, cal_image, cal_points_state, operator_status, camera_settings_box],
         )
         start_rec_btn.click(
             on_start_recording,
-            inputs=[camera_source_input, ball_seed_state],
+            inputs=[camera_source_input, ball_seed_state, person_seed_state, session_active_state],
             outputs=[operator_status, camera_settings_box],
         )
         stop_rec_btn.click(
             on_stop_recording,
-            inputs=[ball_seed_state, goal_points_state, goal_calibration_state],
+            inputs=[
+                cal_points_state,
+                ball_seed_state,
+                goal_posts_state,
+                goal_calibration_state,
+                person_seed_state,
+            ],
             outputs=[
                 recorded_video_state,
                 timestamps_path_state,
@@ -871,68 +1091,180 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                 cal_base_image_state,
                 cal_points_state,
                 ball_seed_state,
+                person_seed_state,
                 click_mode,
-                goal_points_state,
+                goal_posts_state,
                 goal_calibration_state,
-                goal_handle_dropdown,
-                goal_height_input,
-                goal_last_key_state,
+                post1_len_input,
+                post2_len_input,
+                session_active_state,
             ],
             outputs=[
                 cal_image,
                 cal_points_state,
                 ball_seed_state,
+                person_seed_state,
                 operator_status,
                 cal_status,
-                goal_points_state,
+                goal_posts_state,
                 goal_calibration_state,
-                goal_last_key_state,
                 goal_cal_status,
+                click_mode,
             ],
         )
-        nudge_left_btn.click(
-            lambda base, pts, seed, gpts, gh, gh_m, lk: _nudge_goal_point(-3.0, 0.0, base, pts, seed, gpts, gh, gh_m, lk),
-            inputs=[cal_base_image_state, cal_points_state, ball_seed_state, goal_points_state, goal_handle_dropdown, goal_height_input, goal_last_key_state],
-            outputs=[cal_image, goal_points_state, goal_calibration_state, goal_last_key_state, goal_cal_status],
+        start_session_btn.click(
+            on_start_session,
+            inputs=[
+                cal_base_image_state,
+                cal_points_state,
+                ref_label_input,
+                known_len_input,
+                post1_len_input,
+                post2_len_input,
+                goal_posts_state,
+                ball_seed_state,
+                person_seed_state,
+            ],
+            outputs=[
+                session_active_state,
+                calibration_state,
+                goal_calibration_state,
+                cal_image,
+                session_status,
+                cal_status,
+                goal_cal_status,
+                click_mode,
+                ref_label_input,
+                known_len_input,
+                post1_len_input,
+                post2_len_input,
+                clear_post1_btn,
+                clear_post2_btn,
+                clear_goal_btn,
+                apply_cal_btn,
+                clear_cal_btn,
+            ],
         )
-        nudge_right_btn.click(
-            lambda base, pts, seed, gpts, gh, gh_m, lk: _nudge_goal_point(3.0, 0.0, base, pts, seed, gpts, gh, gh_m, lk),
-            inputs=[cal_base_image_state, cal_points_state, ball_seed_state, goal_points_state, goal_handle_dropdown, goal_height_input, goal_last_key_state],
-            outputs=[cal_image, goal_points_state, goal_calibration_state, goal_last_key_state, goal_cal_status],
+        end_session_btn.click(
+            on_end_session,
+            inputs=[
+                cal_base_image_state,
+                cal_points_state,
+                goal_posts_state,
+                goal_calibration_state,
+            ],
+            outputs=[
+                session_active_state,
+                person_seed_state,
+                ball_seed_state,
+                recorded_video_state,
+                timestamps_path_state,
+                snapshots_gallery,
+                scorecard_md,
+                raw_json_out,
+                cal_image,
+                session_status,
+                operator_status,
+                click_mode,
+                ref_label_input,
+                known_len_input,
+                post1_len_input,
+                post2_len_input,
+                clear_post1_btn,
+                clear_post2_btn,
+                clear_goal_btn,
+                apply_cal_btn,
+                clear_cal_btn,
+            ],
         )
-        nudge_up_btn.click(
-            lambda base, pts, seed, gpts, gh, gh_m, lk: _nudge_goal_point(0.0, -3.0, base, pts, seed, gpts, gh, gh_m, lk),
-            inputs=[cal_base_image_state, cal_points_state, ball_seed_state, goal_points_state, goal_handle_dropdown, goal_height_input, goal_last_key_state],
-            outputs=[cal_image, goal_points_state, goal_calibration_state, goal_last_key_state, goal_cal_status],
+        clear_post1_btn.click(
+            lambda base, pts, seed, pseed, gposts, p1_m, p2_m, s_act: on_clear_post(
+                "post1", base, pts, seed, pseed, gposts, p1_m, p2_m, s_act
+            ),
+            inputs=[
+                cal_base_image_state,
+                cal_points_state,
+                ball_seed_state,
+                person_seed_state,
+                goal_posts_state,
+                post1_len_input,
+                post2_len_input,
+                session_active_state,
+            ],
+            outputs=[cal_image, goal_posts_state, goal_calibration_state, goal_cal_status],
         )
-        nudge_down_btn.click(
-            lambda base, pts, seed, gpts, gh, gh_m, lk: _nudge_goal_point(0.0, 3.0, base, pts, seed, gpts, gh, gh_m, lk),
-            inputs=[cal_base_image_state, cal_points_state, ball_seed_state, goal_points_state, goal_handle_dropdown, goal_height_input, goal_last_key_state],
-            outputs=[cal_image, goal_points_state, goal_calibration_state, goal_last_key_state, goal_cal_status],
-        )
-        undo_goal_btn.click(
-            on_undo_goal_point,
-            inputs=[cal_base_image_state, cal_points_state, ball_seed_state, goal_points_state, goal_height_input, goal_last_key_state],
-            outputs=[cal_image, goal_points_state, goal_calibration_state, goal_last_key_state, goal_cal_status],
+        clear_post2_btn.click(
+            lambda base, pts, seed, pseed, gposts, p1_m, p2_m, s_act: on_clear_post(
+                "post2", base, pts, seed, pseed, gposts, p1_m, p2_m, s_act
+            ),
+            inputs=[
+                cal_base_image_state,
+                cal_points_state,
+                ball_seed_state,
+                person_seed_state,
+                goal_posts_state,
+                post1_len_input,
+                post2_len_input,
+                session_active_state,
+            ],
+            outputs=[cal_image, goal_posts_state, goal_calibration_state, goal_cal_status],
         )
         clear_goal_btn.click(
             on_clear_goal,
-            inputs=[cal_base_image_state, cal_points_state, ball_seed_state],
-            outputs=[cal_image, goal_points_state, goal_calibration_state, goal_last_key_state, goal_cal_status],
+            inputs=[
+                cal_base_image_state,
+                cal_points_state,
+                ball_seed_state,
+                person_seed_state,
+                goal_posts_state,
+                goal_calibration_state,
+                session_active_state,
+            ],
+            outputs=[cal_image, goal_posts_state, goal_calibration_state, goal_cal_status],
         )
-        goal_height_input.change(
-            on_goal_height_change,
-            inputs=[goal_height_input, cal_base_image_state, cal_points_state, ball_seed_state, goal_points_state],
+        post1_len_input.change(
+            on_post_lengths_change,
+            inputs=[
+                post1_len_input,
+                post2_len_input,
+                cal_base_image_state,
+                cal_points_state,
+                ball_seed_state,
+                person_seed_state,
+                goal_posts_state,
+            ],
+            outputs=[cal_image, goal_calibration_state, goal_cal_status],
+        )
+        post2_len_input.change(
+            on_post_lengths_change,
+            inputs=[
+                post1_len_input,
+                post2_len_input,
+                cal_base_image_state,
+                cal_points_state,
+                ball_seed_state,
+                person_seed_state,
+                goal_posts_state,
+            ],
             outputs=[cal_image, goal_calibration_state, goal_cal_status],
         )
         apply_cal_btn.click(
             on_apply_calibration,
-            inputs=[cal_points_state, known_len_input, ref_label_input],
+            inputs=[cal_points_state, known_len_input, ref_label_input, session_active_state],
             outputs=[calibration_state, cal_status],
         )
         clear_cal_btn.click(
             on_clear_calibration,
-            inputs=[cal_base_image_state, ball_seed_state, goal_points_state, goal_calibration_state],
+            inputs=[
+                cal_base_image_state,
+                cal_points_state,
+                ball_seed_state,
+                person_seed_state,
+                goal_posts_state,
+                goal_calibration_state,
+                calibration_state,
+                session_active_state,
+            ],
             outputs=[cal_image, cal_points_state, calibration_state, cal_status],
         )
         analyse_btn.click(
@@ -945,17 +1277,28 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                 stride_slider,
                 ball_seed_state,
                 goal_calibration_state,
+                person_seed_state,
             ],
             outputs=[snapshots_gallery, scorecard_md, raw_json_out, operator_status],
         )
         reset_btn.click(
-            on_reset_visitor,
+            on_next_person,
+            inputs=[
+                cal_base_image_state,
+                cal_points_state,
+                goal_posts_state,
+                goal_calibration_state,
+            ],
             outputs=[
+                person_seed_state,
+                ball_seed_state,
                 recorded_video_state,
                 timestamps_path_state,
                 snapshots_gallery,
                 scorecard_md,
                 raw_json_out,
+                cal_image,
+                click_mode,
                 operator_status,
             ],
         )
