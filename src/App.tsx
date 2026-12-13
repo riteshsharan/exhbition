@@ -88,12 +88,12 @@ export default function App() {
               {activeTab === 'setup' && 'Windows 11 & Smartphone Camera Setup'}
             </h1>
             <p className="text-xs text-slate-500 mt-1">
-              Football penalties only · Single stationary camera · Live recording · Click-to-select ball tracking
+              Football penalties only · Single stationary camera · Live recording · Click-to-select ball &amp; 2-goalpost calibration
             </p>
           </div>
 
           <div className="text-xs text-slate-500 font-mono">
-            Beta v2: OpenCV Ball Tracker + YOLOv8n-Pose · Intel i3-1215U CPU
+            Beta v2: OpenCV Ball Tracker + Goal Homography + YOLOv8n-Pose · Intel i3-1215U CPU
           </div>
         </div>
 

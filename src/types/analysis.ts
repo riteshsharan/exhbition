@@ -40,6 +40,66 @@ export interface BallSeed {
   method: string;
 }
 
+export interface TwoGoalpostsNorm {
+  post1: Point2D[];
+  post2: Point2D[];
+}
+
+export interface GoalGeometrySummary {
+  post1HeightPx: number;
+  post2HeightPx: number;
+  perspectiveHeightRatio: number;
+  post1TiltDeg: number;
+  post2TiltDeg: number;
+  goalHeightM: number | null;
+}
+
+export interface GoalCalibrationData {
+  post1BottomNorm: Point2D;
+  post1TopNorm: Point2D;
+  post2BottomNorm: Point2D;
+  post2TopNorm: Point2D;
+  refFrameSize: [number, number];
+  goalHeightM: number | null;
+}
+
+export type GoalDetectionStatus =
+  | 'GOAL'
+  | 'NO_GOAL'
+  | 'UNCERTAIN'
+  | 'NOT_CALIBRATED';
+
+export type GoalDetectionConfidence = 'HIGH' | 'MEDIUM' | 'LOW' | 'N/A';
+
+export interface GoalDetectionDiagnostics {
+  inFlightFrames?: number;
+  entryUv?: [number, number];
+  deepestUv?: [number, number];
+  maxInteriorDepth?: number;
+  groundCrossU?: number | null;
+  exitEdge?: string | null;
+  vEntryPxS?: number;
+  minPostSpeedPxS?: number;
+  netCaptured?: boolean;
+  sizeRatioVsSpot?: number;
+  sizeRatioVsGoalPlane?: number | null;
+  rExpectedGoalPx?: number | null;
+  rMeasuredPx?: number;
+}
+
+export interface GoalDetectionResult {
+  status: GoalDetectionStatus;
+  reason: string;
+  confidence: GoalDetectionConfidence;
+  spotLabel: string | null;
+  crossingFrame: number | null;
+  crossingXY: Point2D | null;
+  crossingUV: Point2D | null;
+  entryMode: string | null;
+  limitations: string[];
+  diagnostics: GoalDetectionDiagnostics;
+}
+
 export interface BallDetection {
   frameIndex: number;
   timestampSec: number;
@@ -50,6 +110,8 @@ export interface BallDetection {
   dtSec: number | null;
   speedPxS: number | null;
   rejectedOutlier: boolean;
+  inFlight?: boolean;
+  apparentRadiusPx?: number | null;
 }
 
 export interface PoseFrameData {
@@ -122,6 +184,7 @@ export interface AnalysisReport {
   ballSummary: BallSummary;
   poseSummary: PoseSummary;
   scorecard: PerformanceScorecard;
+  goalDetection: GoalDetectionResult;
 }
 
 export interface PythonFileItem {

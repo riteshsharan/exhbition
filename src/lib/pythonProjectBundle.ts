@@ -9,12 +9,14 @@ import ballTrackerPy from '../../python_prototype/ball_tracker.py?raw';
 import ballDetectorPy from '../../python_prototype/ball_detector.py?raw';
 import poseAnalyserPy from '../../python_prototype/pose_analyser.py?raw';
 import calibrationPy from '../../python_prototype/calibration.py?raw';
+import goalDetectorPy from '../../python_prototype/goal_detector.py?raw';
 import scoringPy from '../../python_prototype/scoring.py?raw';
 import videoProcessorPy from '../../python_prototype/video_processor.py?raw';
 import preflightPy from '../../python_prototype/preflight.py?raw';
 import appPy from '../../python_prototype/app.py?raw';
 import benchmarkOpenvinoPy from '../../python_prototype/benchmark_openvino.py?raw';
 import testBallTrackerPy from '../../python_prototype/test_ball_tracker.py?raw';
+import testGoalDetectionPy from '../../python_prototype/test_goal_detection.py?raw';
 import testPipelinePy from '../../python_prototype/test_pipeline.py?raw';
 import readmeSetupMd from '../../python_prototype/README_WINDOWS_SETUP.md?raw';
 
@@ -29,9 +31,16 @@ export const PYTHON_PROJECT_FILES: PythonFileItem[] = [
   {
     filename: 'app.py',
     stage: 'Stage 7 · UI',
-    summary: 'Live-only Gradio operator interface with startup preflight, camera scanner, click-to-select ball, progress bar, Impact Foot Angle, and 3 key snapshots.',
+    summary: 'Live-only Gradio operator interface with startup preflight, camera scanner, click-to-select ball, 2-goalpost calibration (Goalpost 1 & Goalpost 2, optional goal height), Impact Foot Angle, and 3 key snapshots.',
     language: 'python',
     content: appPy,
+  },
+  {
+    filename: 'goal_detector.py',
+    stage: 'Stage 5B · Goal Detection',
+    summary: 'Perspective-aware 2-goalpost calibration (3x3 homography), directed ground-line crossing, interior depth & net-capture checks, apparent ball-radius depth validation, and GOAL / NO_GOAL / UNCERTAIN verdicts.',
+    language: 'python',
+    content: goalDetectorPy,
   },
   {
     filename: 'preflight.py',
@@ -43,7 +52,7 @@ export const PYTHON_PROJECT_FILES: PythonFileItem[] = [
   {
     filename: 'ball_tracker.py',
     stage: 'Stage 2 · Ball',
-    summary: 'Click-to-select HSV colour + MOG2 tracker with camera shake guard, foot-overlap filter, and flight quality stats.',
+    summary: 'Click-to-select HSV colour + MOG2 tracker with camera shake guard, foot-overlap filter, blur-resistant apparent_radius_px estimation, and flight quality stats.',
     language: 'python',
     content: ballTrackerPy,
   },
@@ -57,7 +66,7 @@ export const PYTHON_PROJECT_FILES: PythonFileItem[] = [
   {
     filename: 'video_processor.py',
     stage: 'Stage 4 & 7',
-    summary: 'Kick-window CPU pipeline: Pass 1 ball tracker -> Pass 2 YOLOv8n-Pose (imgsz=480, launch window only) -> up to 3 annotated JPEG snapshots.',
+    summary: 'Kick-window CPU pipeline: Pass 1 ball tracker -> Pass 2 YOLOv8n-Pose (imgsz=480, launch window only) -> perspective goal crossing evaluation -> up to 3 annotated JPEG snapshots with goalpost quad & crossing overlay.',
     language: 'python',
     content: videoProcessorPy,
   },
@@ -71,7 +80,7 @@ export const PYTHON_PROJECT_FILES: PythonFileItem[] = [
   {
     filename: 'ball_detector.py',
     stage: 'Kinematics',
-    summary: 'Short-window polynomial trajectory smoother, automatic kick-window detection, and low-confidence (<5 flight frames) peak speed reporting.',
+    summary: 'BallFrameDetection with apparent_radius_px, short-window polynomial trajectory smoother, automatic kick-window detection, and low-confidence (<5 flight frames) peak speed reporting.',
     language: 'python',
     content: ballDetectorPy,
   },
@@ -95,6 +104,13 @@ export const PYTHON_PROJECT_FILES: PythonFileItem[] = [
     summary: 'Centralised live camera settings, kick-window bounds, imgsz=480 default, snapshot flag, and provisional targets.',
     language: 'python',
     content: configPy,
+  },
+  {
+    filename: 'test_goal_detection.py',
+    stage: 'Verification',
+    summary: 'Unit test suite for perspective goalpost calibration, homography, ground/airborne goals, crossbar/wide/in-front rejections, and ambiguous monocular verdicts.',
+    language: 'python',
+    content: testGoalDetectionPy,
   },
   {
     filename: 'test_ball_tracker.py',

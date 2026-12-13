@@ -451,9 +451,18 @@ export class BrowserClickedBallTracker {
   private toDetection(
     c: CandidateBlob,
     frameIndex: number,
-    tSec: number
+    tSec: number,
+    inFlight: boolean
   ): BallDetection {
     const inv = 1 / this.workScale;
+    const bw = Math.max(1, (c.bbox.x2 - c.bbox.x1) * inv);
+    const bh = Math.max(1, (c.bbox.y2 - c.bbox.y1) * inv);
+    const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
+    const apparentRadiusPx =
+      aspect > 1.35
+        ? 0.5 * Math.min(bw, bh)
+        : Math.sqrt(Math.max(1, c.area) / Math.PI) * inv;
+
     return {
       frameIndex,
       timestampSec: tSec,
@@ -469,6 +478,8 @@ export class BrowserClickedBallTracker {
       dtSec: null,
       speedPxS: null,
       rejectedOutlier: false,
+      inFlight,
+      apparentRadiusPx,
     };
   }
 
@@ -506,7 +517,7 @@ export class BrowserClickedBallTracker {
       this.state = 'stationary';
       this.lockPos = { x: best.cx, y: best.cy };
       this.lastStillT = t;
-      return this.toDetection(best, idx, t);
+      return this.toDetection(best, idx, t, false);
     }
     return null;
   }
@@ -525,7 +536,7 @@ export class BrowserClickedBallTracker {
       if (c.colour > best.colour) best = c;
     }
     this.lastStillT = t;
-    return this.toDetection(best, idx, t);
+    return this.toDetection(best, idx, t, false);
   }
 
   private stepFly(
@@ -594,6 +605,6 @@ export class BrowserClickedBallTracker {
       };
     }
 
-    return this.toDetection(best, idx, t);
+    return this.toDetection(best, idx, t, true);
   }
 }
