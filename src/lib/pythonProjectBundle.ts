@@ -9,12 +9,14 @@ import ballTrackerPy from '../../python_prototype/ball_tracker.py?raw';
 import ballDetectorPy from '../../python_prototype/ball_detector.py?raw';
 import poseAnalyserPy from '../../python_prototype/pose_analyser.py?raw';
 import calibrationPy from '../../python_prototype/calibration.py?raw';
+import goalDetectorPy from '../../python_prototype/goal_detector.py?raw';
 import scoringPy from '../../python_prototype/scoring.py?raw';
 import videoProcessorPy from '../../python_prototype/video_processor.py?raw';
 import preflightPy from '../../python_prototype/preflight.py?raw';
 import appPy from '../../python_prototype/app.py?raw';
 import benchmarkOpenvinoPy from '../../python_prototype/benchmark_openvino.py?raw';
 import testBallTrackerPy from '../../python_prototype/test_ball_tracker.py?raw';
+import testGoalDetectionPy from '../../python_prototype/test_goal_detection.py?raw';
 import testPipelinePy from '../../python_prototype/test_pipeline.py?raw';
 import readmeSetupMd from '../../python_prototype/README_WINDOWS_SETUP.md?raw';
 
@@ -83,6 +85,13 @@ export const PYTHON_PROJECT_FILES: PythonFileItem[] = [
     content: calibrationPy,
   },
   {
+    filename: 'goal_detector.py',
+    stage: 'Goal Detection',
+    summary: 'Perspective-aware 4-point goalpost calibration, planar homography, and multi-cue goal crossing detection.',
+    language: 'python',
+    content: goalDetectorPy,
+  },
+  {
     filename: 'scoring.py',
     stage: 'Stage 6 · Score',
     summary: 'Provisional Prototype Performance Index with metric-only Power scoring, optional Impact Foot Angle hook, and low-confidence flagging.',
@@ -102,6 +111,13 @@ export const PYTHON_PROJECT_FILES: PythonFileItem[] = [
     summary: 'Synthetic unit tests for ball tracking, camera shake guard, quality summary, and foot-overlap filtering.',
     language: 'python',
     content: testBallTrackerPy,
+  },
+  {
+    filename: 'test_goal_detection.py',
+    stage: 'Verification',
+    summary: 'Validation tests for manual goalpost calibration, perspective homography, 2D overlap rejection, and goal crossing.',
+    language: 'python',
+    content: testGoalDetectionPy,
   },
   {
     filename: 'test_pipeline.py',

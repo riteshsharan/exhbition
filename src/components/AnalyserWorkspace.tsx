@@ -10,6 +10,7 @@ import {
   Ruler,
   Snowflake,
   Square,
+  Target,
   Video,
 } from 'lucide-react';
 import type {
@@ -17,9 +18,13 @@ import type {
   BallSeed,
   CalibrationData,
   FrameRecord,
+  GoalCalibrationData,
+  GoalHandleKey,
+  GoalNormalizedPoints,
   Point2D,
 } from '../types/analysis';
 import { createBallSeedFromImageData } from '../lib/ballTracker';
+import { buildGoalCalibration, detectGoalCrossing, getGoalQuadPx } from '../lib/goalDetector';
 import {
   PERSPECTIVE_LIMITATION_NOTE,
   buildCalibration,
@@ -30,7 +35,21 @@ import {
 import { runBrowserPenaltyAnalysis } from '../lib/visionEngine';
 import { KinematicsChart } from './KinematicsChart';
 
-type ClickMode = 'ball' | 'calibrate';
+type ClickMode = 'ball' | 'goal' | 'calibrate';
+
+const GOAL_HANDLE_ORDER: GoalHandleKey[] = ['p1A', 'p1B', 'p2A', 'p2B'];
+const GOAL_HANDLE_LABELS: Record<GoalHandleKey, string> = {
+  p1A: 'Post 1 — Boundary 1',
+  p1B: 'Post 1 — Boundary 2',
+  p2A: 'Post 2 — Boundary 1',
+  p2B: 'Post 2 — Boundary 2',
+};
+const GOAL_SHORT_TAGS: Record<GoalHandleKey, string> = {
+  p1A: 'P1-A',
+  p1B: 'P1-B',
+  p2A: 'P2-A',
+  p2B: 'P2-B',
+};
 
 const GRID_COLS = 12;
 const GRID_ROWS = 8;
@@ -101,6 +120,16 @@ export const AnalyserWorkspace: React.FC = () => {
   const [calError, setCalError] = useState<string | null>(null);
   const [hoverPoint, setHoverPoint] = useState<Point2D | null>(null);
 
+  // Perspective goalpost calibration state (normalized to camera frame)
+  const [goalPointsNorm, setGoalPointsNorm] = useState<GoalNormalizedPoints>({});
+  const [goalCalibration, setGoalCalibration] = useState<GoalCalibrationData | null>(null);
+  const [goalActiveHandle, setGoalActiveHandle] = useState<'auto' | GoalHandleKey>('auto');
+  const [goalLastKey, setGoalLastKey] = useState<GoalHandleKey | null>(null);
+  const [goalHeightInput, setGoalHeightInput] = useState('');
+  const [goalStatus, setGoalStatus] = useState<string>(
+    'Goalposts not calibrated yet. Select "Select Goal Post" and click both boundaries (bottom & top) of Post 1 and Post 2.'
+  );
+
   // Analysis state
   const [sampleFps, setSampleFps] = useState(15);
   const [keypointConf, setKeypointConf] = useState(0.5);
@@ -136,6 +165,8 @@ export const AnalyserWorkspace: React.FC = () => {
     ballCellLabel,
     calPoints,
     calibration,
+    goalPointsNorm,
+    goalCalibration,
     hoverPoint,
     clickMode,
     frameFrozen,
@@ -148,6 +179,8 @@ export const AnalyserWorkspace: React.FC = () => {
     ballCellLabel,
     calPoints,
     calibration,
+    goalPointsNorm,
+    goalCalibration,
     hoverPoint,
     clickMode,
     frameFrozen,
@@ -187,10 +220,13 @@ export const AnalyserWorkspace: React.FC = () => {
     };
   }, [videoUrl]);
 
-  // Recompute scorecard immediately if calibration changes after analysis
+  // Recompute scorecard & goal detection immediately if calibration changes after analysis
   useEffect(() => {
     setReport((prev) => {
       if (!prev) return prev;
+      const rawBalls = prev.frames
+        .map((f) => f.ball)
+        .filter((b): b is NonNullable<typeof b> => b !== null);
       return {
         ...prev,
         scorecard: computePerformanceScorecard(
@@ -198,9 +234,17 @@ export const AnalyserWorkspace: React.FC = () => {
           prev.ballSummary,
           calibration
         ),
+        goalCalibration,
+        goalDetection: detectGoalCrossing(
+          rawBalls,
+          goalCalibration,
+          prev.width,
+          prev.height,
+          ballSeed
+        ),
       };
     });
-  }, [calibration]);
+  }, [calibration, goalCalibration, ballSeed]);
 
   // Continuous live gridded camera frame renderer
   useEffect(() => {
@@ -219,6 +263,8 @@ export const AnalyserWorkspace: React.FC = () => {
           ballCellLabel: cellTag,
           calPoints: pts,
           calibration: cal,
+          goalPointsNorm: gPts,
+          goalCalibration: gCal,
           hoverPoint: hover,
           clickMode: mode,
           frameFrozen: frozen,
@@ -347,7 +393,82 @@ export const AnalyserWorkspace: React.FC = () => {
             ctx.restore();
           }
 
-          // 4. Optional calibration reference points & line
+          // 4. Perspective goalpost calibration overlay
+          if (Object.keys(gPts).length > 0) {
+            ctx.save();
+            const toPx = (p: Point2D): Point2D => ({
+              x: p.x * targetW,
+              y: p.y * targetH,
+            });
+            if (gCal) {
+              const [lb, lt, rt, rb] = getGoalQuadPx(gCal, targetW, targetH);
+              ctx.fillStyle = 'rgba(14, 165, 233, 0.16)';
+              ctx.beginPath();
+              ctx.moveTo(lb.x, lb.y);
+              ctx.lineTo(lt.x, lt.y);
+              ctx.lineTo(rt.x, rt.y);
+              ctx.lineTo(rb.x, rb.y);
+              ctx.closePath();
+              ctx.fill();
+
+              // Posts & crossbar in cyan, ground goal line in amber-gold
+              ctx.strokeStyle = '#0EA5E9';
+              ctx.lineWidth = 2.5;
+              ctx.beginPath();
+              ctx.moveTo(lb.x, lb.y);
+              ctx.lineTo(lt.x, lt.y);
+              ctx.moveTo(rb.x, rb.y);
+              ctx.lineTo(rt.x, rt.y);
+              ctx.moveTo(lt.x, lt.y);
+              ctx.lineTo(rt.x, rt.y);
+              ctx.stroke();
+
+              ctx.strokeStyle = '#F59E0B';
+              ctx.lineWidth = 2.5;
+              ctx.beginPath();
+              ctx.moveTo(lb.x, lb.y);
+              ctx.lineTo(rb.x, rb.y);
+              ctx.stroke();
+            } else {
+              ctx.strokeStyle = '#0EA5E9';
+              ctx.lineWidth = 2;
+              if (gPts.p1A && gPts.p1B) {
+                const a = toPx(gPts.p1A);
+                const b = toPx(gPts.p1B);
+                ctx.beginPath();
+                ctx.moveTo(a.x, a.y);
+                ctx.lineTo(b.x, b.y);
+                ctx.stroke();
+              }
+              if (gPts.p2A && gPts.p2B) {
+                const a = toPx(gPts.p2A);
+                const b = toPx(gPts.p2B);
+                ctx.beginPath();
+                ctx.moveTo(a.x, a.y);
+                ctx.lineTo(b.x, b.y);
+                ctx.stroke();
+              }
+            }
+
+            GOAL_HANDLE_ORDER.forEach((key) => {
+              const np = gPts[key];
+              if (!np) return;
+              const px = toPx(np);
+              ctx.beginPath();
+              ctx.arc(px.x, px.y, 6, 0, Math.PI * 2);
+              ctx.fillStyle = '#0EA5E9';
+              ctx.fill();
+              ctx.lineWidth = 2;
+              ctx.strokeStyle = '#FFFFFF';
+              ctx.stroke();
+              ctx.font = '600 12px "IBM Plex Mono", monospace';
+              ctx.fillStyle = '#FFFFFF';
+              ctx.fillText(GOAL_SHORT_TAGS[key], px.x + 9, px.y - 6);
+            });
+            ctx.restore();
+          }
+
+          // 5. Optional calibration reference points & line
           const activePts = cal ? [cal.pointA, cal.pointB] : pts;
           if (activePts.length > 0) {
             ctx.save();
@@ -454,8 +575,118 @@ export const AnalyserWorkspace: React.FC = () => {
       return;
     }
 
+    if (clickMode === 'goal') {
+      const updated: GoalNormalizedPoints = { ...goalPointsNorm };
+      let targetKey: GoalHandleKey;
+      if (goalActiveHandle === 'auto') {
+        const missing = GOAL_HANDLE_ORDER.find((k) => !updated[k]);
+        if (missing) {
+          targetKey = missing;
+        } else {
+          targetKey = GOAL_HANDLE_ORDER.reduce((best, k) => {
+            const p = updated[k]!;
+            const bp = updated[best]!;
+            const dK = Math.hypot(p.x * canvas.width - x, p.y * canvas.height - y);
+            const dBest = Math.hypot(bp.x * canvas.width - x, bp.y * canvas.height - y);
+            return dK < dBest ? k : best;
+          }, GOAL_HANDLE_ORDER[0]);
+        }
+      } else {
+        targetKey = goalActiveHandle;
+      }
+
+      updated[targetKey] = {
+        x: Math.max(0, Math.min(1, x / canvas.width)),
+        y: Math.max(0, Math.min(1, y / canvas.height)),
+      };
+      const parsedHeight = goalHeightInput.trim()
+        ? Number.parseFloat(goalHeightInput)
+        : null;
+      const { calibration: builtGoal, message } = buildGoalCalibration(
+        updated,
+        canvas.width,
+        canvas.height,
+        parsedHeight
+      );
+      setGoalPointsNorm(updated);
+      setGoalCalibration(builtGoal);
+      setGoalLastKey(targetKey);
+      setGoalStatus(message);
+      return;
+    }
+
     setCalError(null);
     setCalPoints((prev) => (prev.length >= 2 ? [{ x, y }] : [...prev, { x, y }]));
+  };
+
+  const applyGoalUpdate = (
+    nextPts: GoalNormalizedPoints,
+    nextHeightStr: string
+  ) => {
+    const parsedHeight = nextHeightStr.trim()
+      ? Number.parseFloat(nextHeightStr)
+      : null;
+    const { calibration: builtGoal, message } = buildGoalCalibration(
+      nextPts,
+      cameraSize.width || 1280,
+      cameraSize.height || 720,
+      parsedHeight
+    );
+    setGoalPointsNorm(nextPts);
+    setGoalCalibration(builtGoal);
+    setGoalStatus(message);
+  };
+
+  const handleNudgeGoalPoint = (dxPx: number, dyPx: number) => {
+    const w = cameraSize.width || 1280;
+    const h = cameraSize.height || 720;
+    let targetKey: GoalHandleKey | null = null;
+    if (goalActiveHandle === 'auto') {
+      if (goalLastKey && goalPointsNorm[goalLastKey]) {
+        targetKey = goalLastKey;
+      } else {
+        const setKeys = GOAL_HANDLE_ORDER.filter((k) => Boolean(goalPointsNorm[k]));
+        targetKey = setKeys.length ? setKeys[setKeys.length - 1] : null;
+      }
+    } else if (goalPointsNorm[goalActiveHandle]) {
+      targetKey = goalActiveHandle;
+    }
+    if (!targetKey || !goalPointsNorm[targetKey]) {
+      setGoalStatus('Place a goalpost point on the gridded frame before nudging.');
+      return;
+    }
+    const cur = goalPointsNorm[targetKey]!;
+    const nextPts: GoalNormalizedPoints = {
+      ...goalPointsNorm,
+      [targetKey]: {
+        x: Math.max(0, Math.min(1, (cur.x * w + dxPx) / w)),
+        y: Math.max(0, Math.min(1, (cur.y * h + dyPx) / h)),
+      },
+    };
+    setGoalLastKey(targetKey);
+    applyGoalUpdate(nextPts, goalHeightInput);
+  };
+
+  const handleUndoGoalPoint = () => {
+    const setKeys = GOAL_HANDLE_ORDER.filter((k) => Boolean(goalPointsNorm[k]));
+    if (!setKeys.length) return;
+    const removeKey =
+      goalLastKey && goalPointsNorm[goalLastKey]
+        ? goalLastKey
+        : setKeys[setKeys.length - 1];
+    const nextPts: GoalNormalizedPoints = { ...goalPointsNorm };
+    delete nextPts[removeKey];
+    setGoalLastKey(null);
+    applyGoalUpdate(nextPts, goalHeightInput);
+  };
+
+  const handleClearGoal = () => {
+    setGoalPointsNorm({});
+    setGoalCalibration(null);
+    setGoalLastKey(null);
+    setGoalStatus(
+      'Goal calibration cleared. Select "Select Goal Post" and click both boundaries of Post 1 and Post 2.'
+    );
   };
 
   const handleGriddedFrameMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -584,6 +815,7 @@ export const AnalyserWorkspace: React.FC = () => {
         videoUrl,
         ballSeed,
         calibration,
+        goalCalibration,
         sampleFps,
         keypointConfThreshold: keypointConf,
         onProgress: (p) => setAnalysisProgress(p),
@@ -644,6 +876,46 @@ export const AnalyserWorkspace: React.FC = () => {
     if (!ctx) return;
 
     ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    if (showCalLine && goalCalibration) {
+      const [lb, lt, rt, rb] = getGoalQuadPx(
+        goalCalibration,
+        canvas.width,
+        canvas.height
+      );
+      ctx.save();
+      ctx.strokeStyle = '#0EA5E9';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(lb.x, lb.y);
+      ctx.lineTo(lt.x, lt.y);
+      ctx.moveTo(rb.x, rb.y);
+      ctx.lineTo(rt.x, rt.y);
+      ctx.moveTo(lt.x, lt.y);
+      ctx.lineTo(rt.x, rt.y);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#F59E0B';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(lb.x, lb.y);
+      ctx.lineTo(rb.x, rb.y);
+      ctx.stroke();
+
+      const crossPt = report?.goalDetection?.crossingPoint;
+      if (crossPt) {
+        const isGoal = report?.goalDetection?.status === 'GOAL';
+        ctx.strokeStyle = isGoal ? '#22C55E' : '#F97316';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(crossPt.x - 8, crossPt.y - 8);
+        ctx.lineTo(crossPt.x + 8, crossPt.y + 8);
+        ctx.moveTo(crossPt.x + 8, crossPt.y - 8);
+        ctx.lineTo(crossPt.x - 8, crossPt.y + 8);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
 
     if (showCalLine && calibration) {
       ctx.save();
@@ -792,6 +1064,7 @@ export const AnalyserWorkspace: React.FC = () => {
     showBall,
     showCalLine,
     calibration,
+    goalCalibration,
     keypointConf,
   ]);
 
@@ -918,29 +1191,41 @@ export const AnalyserWorkspace: React.FC = () => {
             </span>
           </div>
 
-          <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-md mb-3">
+          <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-md mb-3">
             <button
               type="button"
               onClick={() => setClickMode('ball')}
-              className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+              className={`inline-flex items-center justify-center gap-1 px-1.5 py-1.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
                 clickMode === 'ball'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <Crosshair className="w-3 h-3" />
+              <Crosshair className="w-3 h-3 shrink-0" />
               Select Ball
             </button>
             <button
               type="button"
+              onClick={() => setClickMode('goal')}
+              className={`inline-flex items-center justify-center gap-1 px-1.5 py-1.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+                clickMode === 'goal'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Target className="w-3 h-3 shrink-0" />
+              Select Goal Post
+            </button>
+            <button
+              type="button"
               onClick={() => setClickMode('calibrate')}
-              className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+              className={`inline-flex items-center justify-center gap-1 px-1.5 py-1.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
                 clickMode === 'calibrate'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <Ruler className="w-3 h-3" />
+              <Ruler className="w-3 h-3 shrink-0" />
               Calibrate Length
             </button>
           </div>
@@ -966,6 +1251,109 @@ export const AnalyserWorkspace: React.FC = () => {
                   Clear ball selection
                 </button>
               )}
+            </div>
+          ) : clickMode === 'goal' ? (
+            <div className="space-y-3">
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Click the visible bottom &amp; top boundaries of both goalposts on the live camera frame (4 points total). Works from tilted side-angled camera positions.
+              </p>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                    Point to place / adjust
+                  </label>
+                  <select
+                    value={goalActiveHandle}
+                    onChange={(e) =>
+                      setGoalActiveHandle(e.target.value as 'auto' | GoalHandleKey)
+                    }
+                    className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-md bg-white focus:outline-none focus:border-sky-600"
+                  >
+                    <option value="auto">Auto (next / nearest)</option>
+                    {GOAL_HANDLE_ORDER.map((k) => (
+                      <option key={k} value={k}>
+                        {GOAL_HANDLE_LABELS[k]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                    Goal Height (m, optional)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min="0.1"
+                    value={goalHeightInput}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setGoalHeightInput(val);
+                      if (Object.keys(goalPointsNorm).length === 4) {
+                        applyGoalUpdate(goalPointsNorm, val);
+                      }
+                    }}
+                    placeholder="Optional"
+                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-md focus:outline-none focus:border-sky-600"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => handleNudgeGoalPoint(-3, 0)}
+                  className="px-2 py-1 text-[11px] font-mono text-slate-700 bg-slate-100 rounded hover:bg-slate-200"
+                >
+                  ◀ 3px
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleNudgeGoalPoint(3, 0)}
+                  className="px-2 py-1 text-[11px] font-mono text-slate-700 bg-slate-100 rounded hover:bg-slate-200"
+                >
+                  ▶ 3px
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleNudgeGoalPoint(0, -3)}
+                  className="px-2 py-1 text-[11px] font-mono text-slate-700 bg-slate-100 rounded hover:bg-slate-200"
+                >
+                  ▲ 3px
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleNudgeGoalPoint(0, 3)}
+                  className="px-2 py-1 text-[11px] font-mono text-slate-700 bg-slate-100 rounded hover:bg-slate-200"
+                >
+                  ▼ 3px
+                </button>
+                <button
+                  type="button"
+                  onClick={handleUndoGoalPoint}
+                  className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 rounded hover:bg-slate-200"
+                >
+                  Undo
+                </button>
+                <button
+                  type="button"
+                  onClick={handleClearGoal}
+                  className="px-2 py-1 text-[11px] font-medium text-rose-700 bg-rose-50 rounded hover:bg-rose-100"
+                >
+                  Clear Goal
+                </button>
+              </div>
+
+              <p
+                className={`text-xs rounded p-2.5 border leading-relaxed ${
+                  goalCalibration
+                    ? 'text-sky-900 bg-sky-50 border-sky-200'
+                    : 'text-slate-700 bg-slate-50 border-slate-200'
+                }`}
+              >
+                {goalStatus}
+              </p>
             </div>
           ) : (
             <div className="space-y-3">
@@ -1243,7 +1631,15 @@ export const AnalyserWorkspace: React.FC = () => {
                     ? ballSeed
                       ? `Ball locked (${ballCellLabel}) — click anywhere on the grid to re-select`
                       : 'Click directly on the football inside the grid'
-                    : `Calibration mode — click point ${calPoints.length < 2 ? calPoints.length + 1 : 1} of 2`}
+                    : clickMode === 'goal'
+                      ? goalCalibration
+                        ? 'Goalposts calibrated — click near any corner (or choose a point) to adjust'
+                        : `Select Goal Post — click ${
+                            GOAL_HANDLE_LABELS[
+                              GOAL_HANDLE_ORDER.find((k) => !goalPointsNorm[k]) ?? 'p1A'
+                            ]
+                          } (${Object.keys(goalPointsNorm).length}/4)`
+                      : `Calibration mode — click point ${calPoints.length < 2 ? calPoints.length + 1 : 1} of 2`}
                 </div>
               )}
             </div>
@@ -1405,6 +1801,59 @@ export const AnalyserWorkspace: React.FC = () => {
               </div>
             </section>
 
+            {report.goalDetection && (
+              <section
+                className={`border rounded-lg p-4 ${
+                  report.goalDetection.status === 'GOAL'
+                    ? 'bg-emerald-50 border-emerald-200'
+                    : report.goalDetection.status === 'UNCERTAIN'
+                      ? 'bg-amber-50 border-amber-200'
+                      : report.goalDetection.status === 'NO_GOAL'
+                        ? 'bg-rose-50 border-rose-200'
+                        : 'bg-slate-50 border-slate-200'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <span className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+                      Goal Detection
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 text-xs font-mono font-bold rounded ${
+                        report.goalDetection.status === 'GOAL'
+                          ? 'bg-emerald-600 text-white'
+                          : report.goalDetection.status === 'UNCERTAIN'
+                            ? 'bg-amber-600 text-white'
+                            : report.goalDetection.status === 'NO_GOAL'
+                              ? 'bg-rose-600 text-white'
+                              : 'bg-slate-600 text-white'
+                      }`}
+                    >
+                      {report.goalDetection.status}
+                    </span>
+                    {report.goalDetection.spotLabel && (
+                      <span className="text-xs font-medium text-slate-800">
+                        · {report.goalDetection.spotLabel}
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-xs font-mono text-slate-600">
+                    Confidence: {report.goalDetection.confidence}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-800 mt-1.5 leading-relaxed">
+                  {report.goalDetection.reason}
+                </p>
+                {report.goalDetection.limitations.length > 0 && (
+                  <ul className="mt-2 space-y-0.5 text-[11px] text-slate-600 list-disc pl-4">
+                    {report.goalDetection.limitations.map((lim, idx) => (
+                      <li key={idx}>{lim}</li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            )}
+
             <KinematicsChart
               frames={report.frames}
               calibration={calibration}
@@ -1548,7 +1997,9 @@ export const AnalyserWorkspace: React.FC = () => {
                 </p>
               </div>
               <span className="text-xs font-mono text-slate-500">
-                Goal / target detection deferred for later phase
+                {goalCalibration
+                  ? 'Goalposts calibrated (perspective-aware)'
+                  : 'Optional: calibrate goalposts under Select Goal Post'}
               </span>
             </div>
           </section>

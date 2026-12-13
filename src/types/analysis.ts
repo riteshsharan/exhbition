@@ -50,6 +50,40 @@ export interface BallDetection {
   dtSec: number | null;
   speedPxS: number | null;
   rejectedOutlier: boolean;
+  inFlight?: boolean;
+  apparentRadiusPx?: number;
+}
+
+export type GoalHandleKey = 'p1A' | 'p1B' | 'p2A' | 'p2B';
+
+export type GoalNormalizedPoints = Partial<Record<GoalHandleKey, Point2D>>;
+
+export interface GoalCalibrationData {
+  post1BottomNorm: Point2D;
+  post1TopNorm: Point2D;
+  post2BottomNorm: Point2D;
+  post2TopNorm: Point2D;
+  refFrameWidth: number;
+  refFrameHeight: number;
+  goalHeightM: number | null;
+  post1HeightPx: number;
+  post2HeightPx: number;
+  perspectiveHeightRatio: number;
+  post1TiltDeg: number;
+  post2TiltDeg: number;
+}
+
+export interface GoalDetectionResult {
+  status: 'GOAL' | 'NO_GOAL' | 'UNCERTAIN' | 'NOT_CALIBRATED';
+  reason: string;
+  confidence: 'HIGH' | 'MEDIUM' | 'LOW' | 'N/A';
+  spotLabel: string | null;
+  crossingFrame: number | null;
+  crossingPoint: Point2D | null;
+  crossingUv: Point2D | null;
+  entryMode: string | null;
+  limitations: string[];
+  diagnostics: Record<string, string | number | boolean | null | number[]>;
 }
 
 export interface PoseFrameData {
@@ -122,6 +156,8 @@ export interface AnalysisReport {
   ballSummary: BallSummary;
   poseSummary: PoseSummary;
   scorecard: PerformanceScorecard;
+  goalCalibration?: GoalCalibrationData | null;
+  goalDetection?: GoalDetectionResult;
 }
 
 export interface PythonFileItem {

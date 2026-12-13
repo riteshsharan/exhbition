@@ -5,11 +5,13 @@ import type {
   BallSeed,
   CalibrationData,
   FrameRecord,
+  GoalCalibrationData,
   JointPoint,
   PoseFrameData,
   SkeletonJoints,
 } from '../types/analysis';
 import { BrowserClickedBallTracker } from './ballTracker';
+import { detectGoalCrossing } from './goalDetector';
 import {
   calculateSideKneeAngle,
   calculateTorsoInclinationDeg,
@@ -93,6 +95,7 @@ export interface RunAnalysisOptions {
   videoUrl: string;
   ballSeed: BallSeed;
   calibration: CalibrationData | null;
+  goalCalibration?: GoalCalibrationData | null;
   sampleFps?: number;
   keypointConfThreshold?: number;
   onProgress?: (progress: { current: number; total: number; message: string }) => void;
@@ -105,6 +108,7 @@ export async function runBrowserPenaltyAnalysis(
     videoUrl,
     ballSeed,
     calibration,
+    goalCalibration = null,
     sampleFps = 15,
     keypointConfThreshold = 0.5,
     onProgress,
@@ -225,6 +229,7 @@ export async function runBrowserPenaltyAnalysis(
   const ballSummary = computeBallKinematics(rawBalls, width, height, frames.length);
   const poseSummary = summarisePoseSequence(rawPoses, frames.length, keypointConfThreshold);
   const scorecard = computePerformanceScorecard(poseSummary, ballSummary, calibration);
+  const goalDetection = detectGoalCrossing(rawBalls, goalCalibration, width, height, ballSeed);
 
   return {
     width,
@@ -236,5 +241,7 @@ export async function runBrowserPenaltyAnalysis(
     ballSummary,
     poseSummary,
     scorecard,
+    goalCalibration,
+    goalDetection,
   };
 }
