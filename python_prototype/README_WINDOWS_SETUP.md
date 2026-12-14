@@ -1,6 +1,28 @@
-# Football Penalty Kick Analyser (Beta v2) — Windows 11 Setup Guide
+# Football Penalty Kick Booth (`penalty_booth.py`) — Windows 11 Setup Guide
 
 Target Hardware: **Intel Core i3-1215U (6C/8T) · 8 GB RAM · Intel UHD Graphics · Windows 11 (CPU-only)**  
+Active Program: **`penalty_booth.py`** (single-file OpenCV + NumPy, stationary side camera, live feed only, no uploads)
+
+## Quick Start (`penalty_booth.py`)
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install opencv-contrib-python numpy
+python penalty_booth.py --selftest
+python penalty_booth.py --camera 0 --goal-width 2.0
+```
+
+- **Two-post goal setup**: Click **left post, then right post (at the same height)** on the live camera frame.
+- **`--goal-width`**: Real distance in metres between the two posts (default `2.0`).
+- **Outcomes & placement**: Visitor-facing outcomes are strictly **GOAL**, **WIDE**, and **MISS**. GOAL placement labels are **Left corner**, **Centre**, or **Right corner** (thresholds live in `CONFIG`).
+- **Result screen**: Displays score (`0–100`) with **Result / Power / Placement** sub-scores underneath, speed + speed-band word (`Gentle` / `Solid` / `Powerful` / `Rocket`), outcome-based rank title (`SO CLOSE` on WIDE, `TRY AGAIN` on MISS), one coaching tip line, and optional daily rank (`#N of M today` on GOAL only when `CONFIG["SHOW_RANK_TODAY"] = True`).
+- **Keys**: `SPACE` arm kick, `N` next visitor, `B` redo ball, `G` redo goal, `D` toggle debug overlay, `Q` quit.
+
+---
+
+## Legacy Multi-Module Gradio Pipeline (`app.py`) — Reference Notes
+
 Scope: **Football (soccer) penalties only · Single stationary camera · Live recording only (no file uploads) · Click-to-select ball tracking**
 
 ---

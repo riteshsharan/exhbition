@@ -26,7 +26,7 @@ export const PYTHON_PROJECT_FILES: PythonFileItem[] = [
   {
     filename: 'penalty_booth.py',
     stage: 'Single-File · Side Camera',
-    summary: 'Standalone OpenCV + NumPy side-camera penalty booth: 2-click goal segment (A-B), click/box ball tracker (CSRT/CamShift), cross-product crossing, 0-100 scoring, 6s hype overlay, CSV + snapshots, debug toggle (d), and --selftest.',
+    summary: 'Standalone OpenCV + NumPy side-camera penalty booth: 2-post goal line (left/right post), click/box ball tracker, cross-product crossing (GOAL/WIDE/MISS), 0-100 score with Result/Power/Placement breakdown, speed bands, coaching tips, optional daily rank, CSV + snapshots, and --selftest.',
     language: 'python',
     content: penaltyBoothPy,
   },

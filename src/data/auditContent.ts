@@ -30,7 +30,7 @@ export interface StageMilestone {
 }
 
 export const V2_SCOPE_SUMMARY =
-  'Beta v2 narrows the system strictly to football (soccer) penalties on a single STATIONARY live camera with zero file uploads. Session-level calibration (Reference Object, Known Length, Post 1 & Post 2 lengths + 2-goalpost homography) is locked once via Start Session, while individual-level calibration (Person kicker seed + Ball centre) is recalibrated for each visitor via Next Person. A pure OpenCV HSV + MOG2 ball tracker (ball_tracker.py) runs on every frame, and YOLOv8n-Pose runs only inside the detected kick window on CPU (Intel Core i3-1215U, 8 GB RAM).';
+  'The active exhibition booth is penalty_booth.py (single-file OpenCV + NumPy on a stationary side camera, CPU-only Windows 11, Intel i3-1215U, 8 GB RAM). Operators click two points for the goal — left post, then right post (at the same height) — with --goal-width as the real distance in metres between posts. Visitor outcomes are strictly GOAL, WIDE, and MISS (no OVER), showing Result / Power / Placement sub-scores, speed-band words (Gentle / Solid / Powerful / Rocket), Left corner / Centre / Right corner placement, outcome-based rank titles, coaching tips, and optional daily rank.';
 
 export const CV_RECOMMENDATIONS: CvRecommendation[] = [
   {
@@ -81,6 +81,16 @@ export const CV_RECOMMENDATIONS: CvRecommendation[] = [
 ];
 
 export const AUDIT_FINDINGS: AuditFinding[] = [
+  {
+    id: 'PB-01',
+    title: 'Two-Post Goal Model & Visitor Result Breakdown (Active Booth)',
+    area: 'penalty_booth.py · boothAnalysis.ts · AnalyserWorkspace.tsx',
+    severity: 'Implemented',
+    finding:
+      'Operators set the goal inside a tent by clicking left post then right post (at the same height), needing strictly GOAL / WIDE / MISS outcomes, sub-scores, speed words, outcome titles, and coaching tips.',
+    remediation:
+      'Added FORCE_TWO_POST_MODE = True, Left corner / Centre / Right corner placement thresholds in CONFIG, Result/Power/Placement score breakdown, speed bands (Gentle/Solid/Powerful/Rocket), WIDE->SO CLOSE & MISS->TRY AGAIN titles, 5-case coaching tip line, and optional SHOW_RANK_TODAY (#N of M today on GOAL only).',
+  },
   {
     id: 'V2-01',
     title: 'Click-to-Select Ball Replaces Heavy YOLOv8n Ball Pass',
@@ -174,6 +184,12 @@ export const UNRESOLVED_DECISIONS: UnresolvedDecision[] = [
 ];
 
 export const STAGE_ROADMAP: StageMilestone[] = [
+  {
+    stage: 'Active Booth',
+    title: 'Two-Post Penalty Booth & Result Breakdown',
+    moduleFile: 'penalty_booth.py',
+    verificationGate: 'python penalty_booth.py --selftest passes 19/19 checks (two-post crossing, unchanged 47/73/87/40/19 scores, sub-scores, speed words, outcome titles, 5 tips, daily rank).',
+  },
   {
     stage: 'Stage 1',
     title: 'Stationary Live Camera & Recording',

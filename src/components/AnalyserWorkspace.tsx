@@ -1,11 +1,9 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle,
   Camera,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
-  Info,
   Lock,
   Pause,
   Play,
@@ -19,139 +17,101 @@ import {
 import type {
   AnalysisReport,
   BallSeed,
+  BoothResultAnalysis,
   CalibrationData,
   FrameRecord,
-  GoalCalibrationData,
-  GoalDetectionResult,
   PersonSeed,
   Point2D,
-  TwoGoalpostsNorm,
+  TwoPostGoalLine,
 } from '../types/analysis';
 import { createBallSeedFromImageData } from '../lib/ballTracker';
 import {
-  detectGoalCrossing,
-  evaluateGoalpostsNorm,
-  getCanonicalQuadPx,
-  getGoalGeometrySummary,
-} from '../lib/goalDetector';
+  BOOTH_CONFIG,
+  appendTodayBoothScore,
+  computeRankToday,
+  evaluateTwoPostKick,
+  getGoalLinePointsPx,
+  loadTodayBoothScores,
+} from '../lib/boothAnalysis';
 import {
   PERSPECTIVE_LIMITATION_NOTE,
-  buildCalibration,
-  computePerformanceScorecard,
   pxPerSecToKmPerH,
   pxPerSecToMPerSec,
 } from '../lib/kinematics';
-import {
-  resetIndividualCalibration,
-  validateAndBuildSessionCalibration,
-} from '../lib/sessionState';
 import { runBrowserPenaltyAnalysis } from '../lib/visionEngine';
 import { KinematicsChart } from './KinematicsChart';
 
-type ClickMode = 'person' | 'ball' | 'post1' | 'post2' | 'calibrate';
+type ClickMode = 'goal' | 'ball' | 'person';
 
 const GRID_COLS = 12;
 const GRID_ROWS = 8;
 
-function drawGoalOverlay(
+function drawTwoPostGoalOverlay(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
-  goalPostsNorm: TwoGoalpostsNorm,
-  goalCal: GoalCalibrationData | null,
-  goalDetection?: GoalDetectionResult | null
+  goalPointsNorm: Point2D[],
+  boothResult?: BoothResultAnalysis | null
 ): void {
-  const { post1, post2 } = goalPostsNorm;
-  if (!goalCal && post1.length === 0 && post2.length === 0) return;
+  if (goalPointsNorm.length === 0) return;
 
   ctx.save();
+  const pxPts = goalPointsNorm.map((p) => ({ x: p.x * width, y: p.y * height }));
 
-  if (goalCal) {
-    const [lb, lt, rt, rb] = getCanonicalQuadPx(goalCal, width, height);
-
-    // Translucent cyan perspective goal-mouth quad
-    ctx.fillStyle = 'rgba(14, 165, 233, 0.16)';
-    ctx.beginPath();
-    ctx.moveTo(lb.x, lb.y);
-    ctx.lineTo(lt.x, lt.y);
-    ctx.lineTo(rt.x, rt.y);
-    ctx.lineTo(rb.x, rb.y);
-    ctx.closePath();
-    ctx.fill();
-
-    // Left post, crossbar, right post in cyan (#0EA5E9)
+  if (pxPts.length === 2) {
+    // Two-post goal line segment (Left post -> Right post)
     ctx.strokeStyle = '#0EA5E9';
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.moveTo(lb.x, lb.y);
-    ctx.lineTo(lt.x, lt.y);
-    ctx.lineTo(rt.x, rt.y);
-    ctx.lineTo(rb.x, rb.y);
-    ctx.stroke();
-
-    // Ground goal-line in amber (#F59E0B)
-    ctx.strokeStyle = '#F59E0B';
     ctx.lineWidth = 3.5;
     ctx.beginPath();
-    ctx.moveTo(lb.x, lb.y);
-    ctx.lineTo(rb.x, rb.y);
+    ctx.moveTo(pxPts[0].x, pxPts[0].y);
+    ctx.lineTo(pxPts[1].x, pxPts[1].y);
     ctx.stroke();
-  } else {
-    // Draw whichever goalpost segments are already placed
-    ctx.strokeStyle = '#0EA5E9';
-    ctx.lineWidth = 3;
-    if (post1.length === 2) {
+
+    // Subtle ticks at Left corner (0.30) and Right corner (0.70) thresholds
+    const dx = pxPts[1].x - pxPts[0].x;
+    const dy = pxPts[1].y - pxPts[0].y;
+    const len = Math.max(1, Math.hypot(dx, dy));
+    const nx = -dy / len;
+    const ny = dx / len;
+    ctx.strokeStyle = 'rgba(224, 242, 254, 0.7)';
+    ctx.lineWidth = 1.5;
+    for (const frac of [
+      BOOTH_CONFIG.GOAL_LEFT_CORNER_MAX_T,
+      BOOTH_CONFIG.GOAL_RIGHT_CORNER_MIN_T,
+    ]) {
+      const mx = pxPts[0].x + dx * frac;
+      const my = pxPts[0].y + dy * frac;
       ctx.beginPath();
-      ctx.moveTo(post1[0].x * width, post1[0].y * height);
-      ctx.lineTo(post1[1].x * width, post1[1].y * height);
-      ctx.stroke();
-    }
-    if (post2.length === 2) {
-      ctx.beginPath();
-      ctx.moveTo(post2[0].x * width, post2[0].y * height);
-      ctx.lineTo(post2[1].x * width, post2[1].y * height);
+      ctx.moveTo(mx - nx * 7, my - ny * 7);
+      ctx.lineTo(mx + nx * 7, my + ny * 7);
       ctx.stroke();
     }
   }
 
-  // Draw clean endpoint dots and "Post 1" / "Post 2" labels (no corner-handle tags)
-  const postEntries: Array<{ label: string; pts: Point2D[] }> = [
-    { label: 'Post 1', pts: post1 },
-    { label: 'Post 2', pts: post2 },
-  ];
-  for (const { label, pts } of postEntries) {
-    if (pts.length === 0) continue;
-    const pxPts = pts.map((p) => ({ x: p.x * width, y: p.y * height }));
-    for (const p of pxPts) {
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, 5.5, 0, Math.PI * 2);
-      ctx.fillStyle = '#0EA5E9';
-      ctx.fill();
-      ctx.lineWidth = 2;
-      ctx.strokeStyle = '#FFFFFF';
-      ctx.stroke();
-    }
-    const topPt = pxPts.reduce((a, b) => (b.y < a.y ? b : a), pxPts[0]);
+  const labels = ['Left post', 'Right post'];
+  pxPts.forEach((pt, idx) => {
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, 6, 0, Math.PI * 2);
+    ctx.fillStyle = '#0EA5E9';
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.stroke();
+
+    const tag = labels[idx] ?? `Post ${idx + 1}`;
     ctx.font = '600 12px "IBM Plex Mono", monospace';
-    const tw = ctx.measureText(label).width;
-    const lx = Math.min(width - tw - 12, topPt.x + 10);
-    const ly = Math.max(20, topPt.y - 8);
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+    const tw = ctx.measureText(tag).width;
+    const lx = Math.max(8, Math.min(width - tw - 14, pt.x + 10));
+    const ly = Math.max(22, pt.y - 10);
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
     ctx.fillRect(lx - 5, ly - 13, tw + 10, 18);
     ctx.fillStyle = '#E0F2FE';
-    ctx.fillText(label, lx, ly);
-  }
+    ctx.fillText(tag, lx, ly);
+  });
 
-  // Crossing marker on analysed replay
-  if (goalDetection && goalDetection.crossingXY) {
-    const cx = goalDetection.crossingXY.x;
-    const cy = goalDetection.crossingXY.y;
-    const color =
-      goalDetection.status === 'GOAL'
-        ? '#10B981'
-        : goalDetection.status === 'UNCERTAIN'
-          ? '#F59E0B'
-          : '#E11D48';
+  if (boothResult && boothResult.crossingXY) {
+    const { x: cx, y: cy } = boothResult.crossingXY;
+    const color = boothResult.verdict === 'GOAL' ? '#10B981' : '#F59E0B';
 
     ctx.strokeStyle = color;
     ctx.lineWidth = 3;
@@ -167,13 +127,9 @@ function drawGoalOverlay(
     ctx.stroke();
 
     const tag =
-      goalDetection.status === 'GOAL'
-        ? goalDetection.spotLabel
-          ? `GOAL · ${goalDetection.spotLabel}`
-          : 'GOAL'
-        : goalDetection.status === 'UNCERTAIN'
-          ? 'UNCERTAIN'
-          : 'NO GOAL';
+      boothResult.verdict === 'GOAL'
+        ? `GOAL · ${boothResult.detailLabel}`
+        : 'WIDE';
     ctx.font = '600 13px "IBM Plex Mono", monospace';
     const tw = ctx.measureText(tag).width;
     const tx = Math.max(8, Math.min(width - tw - 16, cx + 16));
@@ -209,8 +165,14 @@ const SKELETON_PAIRS: Array<
 ];
 
 function getGridCellLabel(pt: Point2D, width: number, height: number): string {
-  const col = Math.max(0, Math.min(GRID_COLS - 1, Math.floor((pt.x / width) * GRID_COLS)));
-  const row = Math.max(0, Math.min(GRID_ROWS - 1, Math.floor((pt.y / height) * GRID_ROWS)));
+  const col = Math.max(
+    0,
+    Math.min(GRID_COLS - 1, Math.floor((pt.x / width) * GRID_COLS))
+  );
+  const row = Math.max(
+    0,
+    Math.min(GRID_ROWS - 1, Math.floor((pt.y / height) * GRID_ROWS))
+  );
   return `${String.fromCharCode(65 + col)}${row + 1}`;
 }
 
@@ -238,52 +200,32 @@ export const AnalyserWorkspace: React.FC = () => {
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
 
-  // Session state (fixed session-level calibration vs individual-level calibration)
-  const [sessionActive, setSessionActive] = useState(false);
-  const [sessionError, setSessionError] = useState<string | null>(null);
+  // Two-post goal line (left post, then right post at the same height)
+  const [clickMode, setClickMode] = useState<ClickMode>('goal');
+  const [goalPointsNorm, setGoalPointsNorm] = useState<Point2D[]>([]);
+  const [goalWidthInput, setGoalWidthInput] = useState('2.00');
+  const [goalLocked, setGoalLocked] = useState(false);
+  const [goalError, setGoalError] = useState<string | null>(null);
+  const [hoverPoint, setHoverPoint] = useState<Point2D | null>(null);
 
-  // Individual-level parameters (recalibrated for every new person)
-  const [clickMode, setClickMode] = useState<ClickMode>('calibrate');
-  const [personSeed, setPersonSeed] = useState<PersonSeed | null>(null);
-  const [personCellLabel, setPersonCellLabel] = useState<string | null>(null);
-  const [personStatus, setPersonStatus] = useState<string>(
-    'Click directly on the person (kicker) inside the gridded camera frame.'
-  );
+  // Per-visitor selections (Ball required, Kicker optional for pose overlay)
   const [ballSeed, setBallSeed] = useState<BallSeed | null>(null);
   const [ballCellLabel, setBallCellLabel] = useState<string | null>(null);
   const [ballStatus, setBallStatus] = useState<string>(
-    'Click directly on the ball centre inside the gridded camera frame.'
+    'Click on the ball inside the gridded camera frame.'
   );
+  const [personSeed, setPersonSeed] = useState<PersonSeed | null>(null);
+  const [personCellLabel, setPersonCellLabel] = useState<string | null>(null);
 
-  // Session-level parameters (fixed throughout a session)
-  const [calPoints, setCalPoints] = useState<Point2D[]>([]);
-  const [knownLengthInput, setKnownLengthInput] = useState('');
-  const [referenceLabelInput, setReferenceLabelInput] = useState('');
-  const [calibration, setCalibration] = useState<CalibrationData | null>(null);
-  const [calError, setCalError] = useState<string | null>(null);
-  const [hoverPoint, setHoverPoint] = useState<Point2D | null>(null);
-
-  // 2-goalpost calibration state (Post 1 & Post 2, normalized to frame dimensions + lengths)
-  const [goalPostsNorm, setGoalPostsNorm] = useState<TwoGoalpostsNorm>({
-    post1: [],
-    post2: [],
-  });
-  const [post1LengthInput, setPost1LengthInput] = useState('');
-  const [post2LengthInput, setPost2LengthInput] = useState('');
-  const [goalCalibration, setGoalCalibration] =
-    useState<GoalCalibrationData | null>(null);
-  const [goalStatus, setGoalStatus] = useState<{
-    message: string;
-    isError: boolean;
-  }>({
-    message:
-      'Goalposts not set. Click bottom & top of Post 1, then bottom & top of Post 2.',
-    isError: false,
-  });
-
-  // Analysis state
+  // Analysis & Result screen options
   const [sampleFps, setSampleFps] = useState(15);
   const [keypointConf, setKeypointConf] = useState(0.5);
+  const [showRankToday, setShowRankToday] = useState<boolean>(
+    BOOTH_CONFIG.SHOW_RANK_TODAY_DEFAULT
+  );
+  const [todayScores, setTodayScores] = useState<number[]>(() =>
+    loadTodayBoothScores()
+  );
   const [isAnalysing, setIsAnalysing] = useState(false);
   const [analysisProgress, setAnalysisProgress] = useState<{
     current: number;
@@ -297,8 +239,7 @@ export const AnalyserWorkspace: React.FC = () => {
   const [showGrid, setShowGrid] = useState(true);
   const [showPose, setShowPose] = useState(true);
   const [showBall, setShowBall] = useState(true);
-  const [showGoalposts, setShowGoalposts] = useState(true);
-  const [showCalLine, setShowCalLine] = useState(true);
+  const [showGoalLine, setShowGoalLine] = useState(true);
 
   const liveVideoRef = useRef<HTMLVideoElement | null>(null);
   const playbackVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -310,38 +251,66 @@ export const AnalyserWorkspace: React.FC = () => {
   const recordedChunksRef = useRef<Blob[]>([]);
   const recordTimerRef = useRef<number | null>(null);
 
-  // Keep latest state in refs for smooth 60fps canvas rendering without resetting the RAF loop
+  const parsedGoalWidthM = Number.parseFloat(goalWidthInput);
+  const twoPostGoalLine: TwoPostGoalLine | null = useMemo(() => {
+    if (
+      goalPointsNorm.length !== 2 ||
+      !Number.isFinite(parsedGoalWidthM) ||
+      parsedGoalWidthM <= 0
+    ) {
+      return null;
+    }
+    const pxDist = Math.hypot(
+      (goalPointsNorm[1].x - goalPointsNorm[0].x) * cameraSize.width,
+      (goalPointsNorm[1].y - goalPointsNorm[0].y) * cameraSize.height
+    );
+    if (pxDist < 12) return null;
+    return {
+      leftPostNorm: goalPointsNorm[0],
+      rightPostNorm: goalPointsNorm[1],
+      goalWidthM: parsedGoalWidthM,
+      refFrameSize: [cameraSize.width, cameraSize.height],
+    };
+  }, [goalPointsNorm, parsedGoalWidthM, cameraSize.width, cameraSize.height]);
+
+  // Derived pixel-to-metre calibration directly from the two-post goal line
+  const derivedCalibration: CalibrationData | null = useMemo(() => {
+    if (!twoPostGoalLine) return null;
+    const { leftPost, rightPost, lengthPx, pixelToMetreRatio } =
+      getGoalLinePointsPx(twoPostGoalLine, cameraSize.width, cameraSize.height);
+    return {
+      pointA: leftPost,
+      pointB: rightPost,
+      knownLengthM: twoPostGoalLine.goalWidthM,
+      referenceLabel: 'Goal width (left to right post)',
+      referenceLengthPx: lengthPx,
+      pixelToMetreRatio,
+    };
+  }, [twoPostGoalLine, cameraSize.width, cameraSize.height]);
+
   const drawStateRef = useRef({
     showGrid,
-    personSeed,
-    personCellLabel,
+    goalPointsNorm,
     ballSeed,
     ballCellLabel,
-    calPoints,
-    calibration,
-    goalPostsNorm,
-    goalCalibration,
+    personSeed,
+    personCellLabel,
     hoverPoint,
     clickMode,
     frameFrozen,
     isRecording,
-    recordElapsedSec,
   });
   drawStateRef.current = {
     showGrid,
-    personSeed,
-    personCellLabel,
+    goalPointsNorm,
     ballSeed,
     ballCellLabel,
-    calPoints,
-    calibration,
-    goalPostsNorm,
-    goalCalibration,
+    personSeed,
+    personCellLabel,
     hoverPoint,
     clickMode,
     frameFrozen,
     isRecording,
-    recordElapsedSec,
   };
 
   const stopCameraStream = useCallback(() => {
@@ -376,49 +345,48 @@ export const AnalyserWorkspace: React.FC = () => {
     };
   }, [videoUrl]);
 
-  // Recompute 2-goalpost calibration whenever Post 1, Post 2, post lengths, or frame size change
-  useEffect(() => {
-    const res = evaluateGoalpostsNorm(
-      goalPostsNorm,
-      cameraSize.width,
-      cameraSize.height,
-      post1LengthInput,
-      post2LengthInput
-    );
-    setGoalCalibration(res.calibration);
-    setGoalStatus({ message: res.statusMessage, isError: res.isError });
-  }, [goalPostsNorm, post1LengthInput, post2LengthInput, cameraSize.width, cameraSize.height]);
-
-  // Recompute scorecard and goal detection immediately if calibration changes after analysis
+  // Re-evaluate booth result immediately if goal width changes after analysis
   useEffect(() => {
     setReport((prev) => {
-      if (!prev) return prev;
+      if (!prev || !twoPostGoalLine) return prev;
       const ballDets = prev.frames.flatMap((f) => (f.ball ? [f.ball] : []));
+      const { pixelToMetreRatio } = getGoalLinePointsPx(
+        twoPostGoalLine,
+        prev.width,
+        prev.height
+      );
+      const peakKmh =
+        prev.ballSummary.peakSpeedPxS !== null
+          ? prev.ballSummary.peakSpeedPxS * pixelToMetreRatio * 3.6
+          : 0;
+      const recalculated = evaluateTwoPostKick({
+        detections: ballDets,
+        goalLine: twoPostGoalLine,
+        frameWidth: prev.width,
+        frameHeight: prev.height,
+        ballSeedXY: ballSeed?.point ?? null,
+        ballSeedFrameSize: ballSeed
+          ? [ballSeed.frameWidth, ballSeed.frameHeight]
+          : null,
+        peakSpeedKmh: peakKmh,
+        todayScores: todayScores.slice(0, Math.max(0, todayScores.length - 1)),
+      });
       return {
         ...prev,
-        scorecard: computePerformanceScorecard(
-          prev.poseSummary,
-          prev.ballSummary,
-          calibration
-        ),
-        goalDetection: detectGoalCrossing({
-          detections: ballDets,
-          goalCal: goalCalibration,
-          frameWidth: prev.width,
-          frameHeight: prev.height,
-          ballSeedXY: ballSeed?.point ?? null,
-          ballSeedRadiusPx: ballSeed?.radiusPx ?? null,
-          ballSeedFrameSize: ballSeed
-            ? [ballSeed.frameWidth, ballSeed.frameHeight]
-            : null,
-        }),
+        boothResult: {
+          ...recalculated,
+          rankTodayText:
+            recalculated.verdict === 'GOAL'
+              ? computeRankToday(recalculated.breakdown.score, todayScores).text
+              : null,
+        },
       };
     });
-  }, [calibration, goalCalibration, ballSeed]);
+  }, [twoPostGoalLine, ballSeed, todayScores]);
 
   // Continuous live gridded camera frame renderer
   useEffect(() => {
-    if (videoUrl) return; // Replay view takes over when a recorded clip is loaded
+    if (videoUrl) return;
     let rafId = 0;
 
     const render = () => {
@@ -429,14 +397,11 @@ export const AnalyserWorkspace: React.FC = () => {
       if (canvas && rawCanvas) {
         const {
           showGrid: gridOn,
-          personSeed: pSeed,
-          personCellLabel: pCellTag,
+          goalPointsNorm: gPts,
           ballSeed: seed,
           ballCellLabel: cellTag,
-          calPoints: pts,
-          calibration: cal,
-          goalPostsNorm: gPosts,
-          goalCalibration: gCal,
+          personSeed: pSeed,
+          personCellLabel: pCellTag,
           hoverPoint: hover,
           clickMode: mode,
           frameFrozen: frozen,
@@ -444,7 +409,11 @@ export const AnalyserWorkspace: React.FC = () => {
         } = drawStateRef.current;
 
         const hasLiveFrame =
-          cameraActive && video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0;
+          cameraActive &&
+          video &&
+          video.readyState >= 2 &&
+          video.videoWidth > 0 &&
+          video.videoHeight > 0;
 
         const targetW = hasLiveFrame ? video.videoWidth : rawCanvas.width || 1280;
         const targetH = hasLiveFrame ? video.videoHeight : rawCanvas.height || 720;
@@ -455,7 +424,6 @@ export const AnalyserWorkspace: React.FC = () => {
           setCameraSize({ width: targetW, height: targetH });
         }
 
-        // Capture unmodified live pixels into rawFrameCanvas whenever not frozen
         if (hasLiveFrame && !frozen) {
           if (rawCanvas.width !== targetW || rawCanvas.height !== targetH) {
             rawCanvas.width = targetW;
@@ -471,7 +439,6 @@ export const AnalyserWorkspace: React.FC = () => {
         if (ctx) {
           ctx.clearRect(0, 0, targetW, targetH);
 
-          // 1. Background image (live or frozen camera frame, or clean dark slate when idle)
           if (cameraActive && rawCanvas.width > 0 && rawCanvas.height > 0) {
             ctx.drawImage(rawCanvas, 0, 0, targetW, targetH);
           } else {
@@ -479,39 +446,39 @@ export const AnalyserWorkspace: React.FC = () => {
             ctx.fillRect(0, 0, targetW, targetH);
           }
 
-          // 2. Crisp coordinate grid directly inside the camera frame
           if (gridOn) {
             const cellW = targetW / GRID_COLS;
             const cellH = targetH / GRID_ROWS;
 
-            // Subtle hovered cell highlight so targeting feels tactile
             if (hover && cameraActive && !rec) {
-              const hc = Math.max(0, Math.min(GRID_COLS - 1, Math.floor(hover.x / cellW)));
-              const hr = Math.max(0, Math.min(GRID_ROWS - 1, Math.floor(hover.y / cellH)));
+              const hc = Math.max(
+                0,
+                Math.min(GRID_COLS - 1, Math.floor(hover.x / cellW))
+              );
+              const hr = Math.max(
+                0,
+                Math.min(GRID_ROWS - 1, Math.floor(hover.y / cellH))
+              );
               ctx.fillStyle =
                 mode === 'ball'
                   ? 'rgba(16, 185, 129, 0.16)'
                   : mode === 'person'
                     ? 'rgba(245, 158, 11, 0.16)'
-                    : mode === 'post1' || mode === 'post2'
-                      ? 'rgba(14, 165, 233, 0.16)'
-                      : 'rgba(37, 99, 235, 0.16)';
+                    : 'rgba(14, 165, 233, 0.16)';
               ctx.fillRect(hc * cellW, hr * cellH, cellW, cellH);
               ctx.strokeStyle =
                 mode === 'ball'
                   ? 'rgba(52, 211, 153, 0.85)'
                   : mode === 'person'
                     ? 'rgba(251, 191, 36, 0.9)'
-                    : mode === 'post1' || mode === 'post2'
-                      ? 'rgba(56, 189, 248, 0.9)'
-                      : 'rgba(96, 165, 250, 0.85)';
+                    : 'rgba(56, 189, 248, 0.9)';
               ctx.lineWidth = 2;
               ctx.strokeRect(hc * cellW + 1, hr * cellH + 1, cellW - 2, cellH - 2);
             }
 
             ctx.save();
             ctx.strokeStyle = cameraActive
-              ? 'rgba(248, 250, 252, 0.32)'
+              ? 'rgba(248, 250, 252, 0.30)'
               : 'rgba(148, 163, 184, 0.22)';
             ctx.lineWidth = 1;
             ctx.beginPath();
@@ -527,7 +494,6 @@ export const AnalyserWorkspace: React.FC = () => {
             }
             ctx.stroke();
 
-            // Grid axis labels (A-L across top, 1-8 along left)
             ctx.font = '600 13px "IBM Plex Mono", monospace';
             ctx.fillStyle = cameraActive
               ? 'rgba(248, 250, 252, 0.72)'
@@ -541,7 +507,10 @@ export const AnalyserWorkspace: React.FC = () => {
             ctx.restore();
           }
 
-          // 3. Selected Person overlay on the gridded camera frame
+          // Two-post goal line overlay
+          drawTwoPostGoalOverlay(ctx, targetW, targetH, gPts, null);
+
+          // Optional kicker overlay
           if (pSeed) {
             ctx.save();
             const px = pSeed.point.x;
@@ -552,26 +521,19 @@ export const AnalyserWorkspace: React.FC = () => {
             ctx.arc(px, py, 18, 0, Math.PI * 2);
             ctx.stroke();
 
-            ctx.beginPath();
-            ctx.moveTo(px - 10, py);
-            ctx.lineTo(px + 10, py);
-            ctx.moveTo(px, py - 10);
-            ctx.lineTo(px, py + 10);
-            ctx.stroke();
-
-            const tag = pCellTag ? `PERSON · ${pCellTag}` : 'PERSON LOCKED';
-            ctx.font = '600 14px "IBM Plex Mono", monospace';
+            const tag = pCellTag ? `KICKER · ${pCellTag}` : 'KICKER';
+            ctx.font = '600 13px "IBM Plex Mono", monospace';
             const tw = ctx.measureText(tag).width;
-            const tx = Math.min(targetW - tw - 16, px + 24);
+            const tx = Math.min(targetW - tw - 16, px + 22);
             const ty = Math.max(26, py - 8);
             ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
-            ctx.fillRect(tx - 6, ty - 15, tw + 12, 22);
+            ctx.fillRect(tx - 6, ty - 14, tw + 12, 20);
             ctx.fillStyle = '#FBBF24';
             ctx.fillText(tag, tx, ty + 1);
             ctx.restore();
           }
 
-          // 4. Locked Ball overlay on the gridded camera frame
+          // Locked ball overlay
           if (seed) {
             ctx.save();
             const bx = seed.point.x;
@@ -600,36 +562,6 @@ export const AnalyserWorkspace: React.FC = () => {
             ctx.fillRect(tx - 6, ty - 15, tw + 12, 22);
             ctx.fillStyle = '#4ADE80';
             ctx.fillText(tag, tx, ty + 1);
-            ctx.restore();
-          }
-
-          // 4. 2-Goalpost perspective overlay
-          drawGoalOverlay(ctx, targetW, targetH, gPosts, gCal, null);
-
-          // 5. Optional calibration reference points & line
-          const activePts = cal ? [cal.pointA, cal.pointB] : pts;
-          if (activePts.length > 0) {
-            ctx.save();
-            ctx.strokeStyle = '#38BDF8';
-            ctx.lineWidth = 2.5;
-            if (activePts.length === 2) {
-              ctx.beginPath();
-              ctx.moveTo(activePts[0].x, activePts[0].y);
-              ctx.lineTo(activePts[1].x, activePts[1].y);
-              ctx.stroke();
-            }
-            activePts.forEach((p, idx) => {
-              ctx.beginPath();
-              ctx.arc(p.x, p.y, 7, 0, Math.PI * 2);
-              ctx.fillStyle = '#0284C7';
-              ctx.fill();
-              ctx.lineWidth = 2;
-              ctx.strokeStyle = '#FFFFFF';
-              ctx.stroke();
-              ctx.font = '600 13px "IBM Plex Mono", monospace';
-              ctx.fillStyle = '#FFFFFF';
-              ctx.fillText(idx === 0 ? 'P1' : 'P2', p.x + 10, p.y - 8);
-            });
             ctx.restore();
           }
         }
@@ -662,12 +594,8 @@ export const AnalyserWorkspace: React.FC = () => {
       setFrameFrozen(false);
       setVideoUrl(null);
       setReport(null);
-      setSessionError(null);
-      setPersonStatus(
-        'Camera live. Start a session, then click the person (kicker) on the gridded frame.'
-      );
       setBallStatus(
-        'Camera live. Click directly on the ball centre inside the gridded camera frame.'
+        'Camera live. Set left post then right post, then click on the ball.'
       );
 
       requestAnimationFrame(() => {
@@ -700,19 +628,29 @@ export const AnalyserWorkspace: React.FC = () => {
     const x = ((e.clientX - rect.left) / rect.width) * canvas.width;
     const y = ((e.clientY - rect.top) / rect.height) * canvas.height;
 
-    if (clickMode === 'person') {
-      const cell = getGridCellLabel({ x, y }, rawCanvas.width, rawCanvas.height);
-      setPersonSeed({
-        point: { x, y },
-        frameWidth: rawCanvas.width,
-        frameHeight: rawCanvas.height,
-      });
-      setPersonCellLabel(cell);
-      setPersonStatus(
-        `Person identified in grid cell ${cell} at (${Math.round(x)}, ${Math.round(y)}) px.`
-      );
-      setCameraError(null);
-      if (!ballSeed) {
+    if (clickMode === 'goal') {
+      if (goalLocked) {
+        setGoalError('Goal line is locked. Unlock it to re-click the two posts.');
+        return;
+      }
+      setGoalError(null);
+      const ptNorm: Point2D = {
+        x: Math.max(0, Math.min(1, x / canvas.width)),
+        y: Math.max(0, Math.min(1, y / canvas.height)),
+      };
+      const next =
+        goalPointsNorm.length >= 2 ? [ptNorm] : [...goalPointsNorm, ptNorm];
+      setGoalPointsNorm(next);
+      if (next.length === 2) {
+        const pxDist = Math.hypot(
+          (next[1].x - next[0].x) * canvas.width,
+          (next[1].y - next[0].y) * canvas.height
+        );
+        if (pxDist < 12) {
+          setGoalError('Click two distinct points: left post, then right post.');
+          return;
+        }
+        setGoalLocked(true);
         setClickMode('ball');
       }
       return;
@@ -727,7 +665,9 @@ export const AnalyserWorkspace: React.FC = () => {
       if (seed) {
         setBallSeed(seed);
         setBallCellLabel(cell);
-        setBallStatus(`Ball centre locked in grid cell ${cell} at (${Math.round(x)}, ${Math.round(y)}) px. Ready to record.`);
+        setBallStatus(
+          `Ball locked in cell ${cell} at (${Math.round(x)}, ${Math.round(y)}) px. Ready to record.`
+        );
         setCameraError(null);
       } else {
         setBallStatus(message);
@@ -735,92 +675,13 @@ export const AnalyserWorkspace: React.FC = () => {
       return;
     }
 
-    if (sessionActive) {
-      setSessionError(
-        'Session-level calibration (Reference Object, Known Length, Post 1, Post 2) is locked during an active session.'
-      );
-      return;
-    }
-
-    if (clickMode === 'post1' || clickMode === 'post2') {
-      const nx = Math.max(0, Math.min(1, x / canvas.width));
-      const ny = Math.max(0, Math.min(1, y / canvas.height));
-      const pt: Point2D = { x: nx, y: ny };
-      const curList = goalPostsNorm[clickMode];
-      const nextList = curList.length >= 2 ? [pt] : [...curList, pt];
-
-      setGoalPostsNorm({
-        ...goalPostsNorm,
-        [clickMode]: nextList,
-      });
-      if (clickMode === 'post1' && nextList.length === 2 && goalPostsNorm.post2.length === 0) {
-        setClickMode('post2');
-      }
-      return;
-    }
-
-    setCalError(null);
-    setCalPoints((prev) => (prev.length >= 2 ? [{ x, y }] : [...prev, { x, y }]));
-  };
-
-  const handleClearPost = (postKey: 'post1' | 'post2') => {
-    if (sessionActive) return;
-    setGoalPostsNorm((prev) => ({ ...prev, [postKey]: [] }));
-  };
-
-  const handleClearGoal = () => {
-    if (sessionActive) return;
-    setGoalPostsNorm({ post1: [], post2: [] });
-  };
-
-  const handleStartSession = () => {
-    setSessionError(null);
-    const res = validateAndBuildSessionCalibration(
-      {
-        sessionActive,
-        referenceLabelInput,
-        calPoints,
-        knownLengthInput,
-        calibration,
-        post1LengthInput,
-        post2LengthInput,
-        goalPostsNorm,
-        goalCalibration,
-      },
-      cameraSize.width,
-      cameraSize.height
-    );
-    if (!res.ok) {
-      setSessionError(res.error);
-      return;
-    }
-    setCalibration(res.calibration);
-    setGoalCalibration(res.goalCalibration);
-    setSessionActive(true);
-    setSessionError(null);
-    setClickMode('person');
-  };
-
-  const handleEndSession = () => {
-    const resetInd = resetIndividualCalibration();
-    setSessionActive(false);
-    setSessionError(null);
-    setPersonSeed(resetInd.personSeed);
-    setPersonCellLabel(resetInd.personCellLabel);
-    setPersonStatus('Click directly on the person (kicker) inside the gridded camera frame.');
-    setBallSeed(resetInd.ballSeed);
-    setBallCellLabel(resetInd.ballCellLabel);
-    setBallStatus('Click directly on the ball centre inside the gridded camera frame.');
-    if (playbackVideoRef.current) {
-      playbackVideoRef.current.pause();
-    }
-    setVideoUrl(null);
-    setVideoMeta(null);
-    setReport(null);
-    setAnalysisError(null);
-    setCurrentTimeSec(0);
-    setIsPlaying(false);
-    setClickMode('calibrate');
+    const cell = getGridCellLabel({ x, y }, rawCanvas.width, rawCanvas.height);
+    setPersonSeed({
+      point: { x, y },
+      frameWidth: rawCanvas.width,
+      frameHeight: rawCanvas.height,
+    });
+    setPersonCellLabel(cell);
   };
 
   const handleGriddedFrameMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -833,27 +694,26 @@ export const AnalyserWorkspace: React.FC = () => {
     setHoverPoint({ x, y });
   };
 
+  const handleClearGoal = () => {
+    setGoalLocked(false);
+    setGoalPointsNorm([]);
+    setGoalError(null);
+    setClickMode('goal');
+  };
+
   const handleStartRecording = () => {
     if (!cameraActive || !streamRef.current) {
       setCameraError('Camera failed to open. Activate the stationary camera first.');
       return;
     }
-    if (!sessionActive) {
+    if (!twoPostGoalLine) {
       setCameraError(
-        'Start a session first: select the Reference Object, enter its Known Length, and enter Post 1 and Post 2 lengths.'
-      );
-      return;
-    }
-    if (!personSeed) {
-      setCameraError(
-        'Select the person on the gridded camera frame first before recording.'
+        'Set the goal first: click left post, then right post (at the same height), and enter a valid goal width.'
       );
       return;
     }
     if (!ballSeed) {
-      setCameraError(
-        'Select the ball centre on the gridded camera frame first so tracking locks onto the ball.'
-      );
+      setCameraError('Click on the ball inside the gridded camera frame first.');
       return;
     }
     setCameraError(null);
@@ -916,50 +776,25 @@ export const AnalyserWorkspace: React.FC = () => {
     setIsRecording(false);
   };
 
-  const handleApplyCalibration = () => {
-    if (sessionActive) return;
-    setCalError(null);
-    if (calPoints.length !== 2) {
-      setCalError('Click two endpoints on the gridded camera frame first.');
-      return;
-    }
-    const parsedM = Number.parseFloat(knownLengthInput);
-    const built = buildCalibration(
-      calPoints[0],
-      calPoints[1],
-      parsedM,
-      referenceLabelInput
-    );
-    if (!built) {
-      setCalError('Enter a positive physical length in metres (> 0) and two distinct points.');
-      return;
-    }
-    setCalibration(built);
-  };
-
-  const handleClearCalibration = () => {
-    if (sessionActive) return;
-    setCalibration(null);
-    setCalPoints([]);
-    setCalError(null);
-  };
-
   const handleRunAnalysis = async () => {
     if (!videoUrl) return;
-    if (!personSeed) {
-      setAnalysisError('Select the person on the gridded camera frame before analysing.');
+    if (!twoPostGoalLine) {
+      setAnalysisError(
+        'Set the goal line (left post, then right post) before analysing.'
+      );
       return;
     }
     if (!ballSeed) {
-      setAnalysisError('Select the ball centre on the gridded camera frame before analysing.');
+      setAnalysisError('Click on the ball before analysing.');
       return;
     }
+
     setIsAnalysing(true);
     setAnalysisError(null);
     setAnalysisProgress({
       current: 0,
       total: 1,
-      message: 'Initialising click-to-track ball & pose analysis...',
+      message: 'Analysing two-post crossing, ball speed & score breakdown...',
     });
 
     try {
@@ -967,12 +802,31 @@ export const AnalyserWorkspace: React.FC = () => {
         videoUrl,
         ballSeed,
         personSeed,
-        calibration,
-        goalCalibration,
+        calibration: derivedCalibration,
+        twoPostGoalLine,
+        todayScores,
         sampleFps,
         keypointConfThreshold: keypointConf,
         onProgress: (p) => setAnalysisProgress(p),
       });
+
+      if (result.boothResult) {
+        const updatedScores = appendTodayBoothScore(
+          result.boothResult.breakdown.score
+        );
+        setTodayScores(updatedScores);
+        result.boothResult = {
+          ...result.boothResult,
+          rankTodayText:
+            result.boothResult.verdict === 'GOAL'
+              ? computeRankToday(
+                  result.boothResult.breakdown.score,
+                  updatedScores
+                ).text
+              : null,
+        };
+      }
+
       setReport(result);
       setIsPlaying(false);
       if (playbackVideoRef.current) {
@@ -984,7 +838,7 @@ export const AnalyserWorkspace: React.FC = () => {
       setAnalysisError(
         err instanceof Error
           ? err.message
-          : 'Computer-vision analysis failed. Check network access for pose weights or run the local Python prototype.'
+          : 'Computer-vision analysis failed. Run python_prototype/penalty_booth.py locally if offline.'
       );
     } finally {
       setIsAnalysing(false);
@@ -992,30 +846,26 @@ export const AnalyserWorkspace: React.FC = () => {
     }
   };
 
-  const handleNextPerson = () => {
+  const handleNextVisitor = () => {
     if (playbackVideoRef.current) {
       playbackVideoRef.current.pause();
     }
-    // Retain ALL session-level calibration (reference object, known length, Post 1 length, Post 2 length)
-    // and reset ONLY individual-level parameters (Person and Ball centre) plus the previous attempt's clip/report.
-    const resetInd = resetIndividualCalibration();
-    setPersonSeed(resetInd.personSeed);
-    setPersonCellLabel(resetInd.personCellLabel);
-    setPersonStatus('New person: click the person (kicker) on the gridded camera frame.');
-    setBallSeed(resetInd.ballSeed);
-    setBallCellLabel(resetInd.ballCellLabel);
-    setBallStatus('New person: click the ball centre on the gridded camera frame.');
+    // Keep the locked two-post goal line; clear per-visitor ball, kicker & previous clip
+    setBallSeed(null);
+    setBallCellLabel(null);
+    setBallStatus('Next visitor: click on the ball inside the gridded frame.');
+    setPersonSeed(null);
+    setPersonCellLabel(null);
     setVideoUrl(null);
     setVideoMeta(null);
     setReport(null);
     setAnalysisError(null);
     setCurrentTimeSec(0);
     setIsPlaying(false);
-    setClickMode('person');
+    setClickMode(twoPostGoalLine ? 'ball' : 'goal');
   };
 
-  // Nearest analysed frame for playback canvas overlay
-  const activeFrame: FrameRecord | null = React.useMemo(() => {
+  const activeFrame: FrameRecord | null = useMemo(() => {
     if (!report || !report.frames.length) return null;
     let closest = report.frames[0];
     let minDiff = Math.abs(closest.timestampSec - currentTimeSec);
@@ -1029,7 +879,7 @@ export const AnalyserWorkspace: React.FC = () => {
     return closest;
   }, [report, currentTimeSec]);
 
-  // Draw real CV overlays onto recorded replay canvas
+  // Draw CV overlays on recorded replay canvas
   useEffect(() => {
     const canvas = overlayCanvasRef.current;
     if (!canvas || !videoMeta) return;
@@ -1040,31 +890,14 @@ export const AnalyserWorkspace: React.FC = () => {
 
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-    if (
-      showGoalposts &&
-      (goalCalibration ||
-        goalPostsNorm.post1.length > 0 ||
-        goalPostsNorm.post2.length > 0)
-    ) {
-      drawGoalOverlay(
+    if (showGoalLine && goalPointsNorm.length > 0) {
+      drawTwoPostGoalOverlay(
         ctx,
         canvas.width,
         canvas.height,
-        goalPostsNorm,
-        goalCalibration,
-        report?.goalDetection ?? null
+        goalPointsNorm,
+        report?.boothResult ?? null
       );
-    }
-
-    if (showCalLine && calibration) {
-      ctx.save();
-      ctx.strokeStyle = '#059669';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(calibration.pointA.x, calibration.pointA.y);
-      ctx.lineTo(calibration.pointB.x, calibration.pointB.y);
-      ctx.stroke();
-      ctx.restore();
     }
 
     if (!report || !activeFrame) return;
@@ -1105,10 +938,10 @@ export const AnalyserWorkspace: React.FC = () => {
         const spd = activeFrame.ball.speedPxS;
         let label = 'Tracked Ball';
         if (spd !== null) {
-          const kmh = pxPerSecToKmPerH(spd, calibration);
+          const kmh = pxPerSecToKmPerH(spd, derivedCalibration);
           label =
             kmh !== null
-              ? `${kmh.toFixed(1)} km/h (${spd.toFixed(0)} px/s)`
+              ? `${kmh.toFixed(1)} km/h`
               : `${spd.toFixed(0)} px/s`;
         }
         ctx.font = '600 13px "IBM Plex Mono", monospace';
@@ -1170,29 +1003,6 @@ export const AnalyserWorkspace: React.FC = () => {
         ctx.lineWidth = 1.5;
         ctx.stroke();
       });
-
-      const drawAngleTag = (pt: Point2D | undefined, text: string) => {
-        if (!pt) return;
-        ctx.font = '600 12px "IBM Plex Mono", monospace';
-        const tw = ctx.measureText(text).width;
-        ctx.fillStyle = 'rgba(15, 23, 42, 0.8)';
-        ctx.fillRect(pt.x + 8, pt.y - 10, tw + 10, 18);
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillText(text, pt.x + 13, pt.y + 3);
-      };
-
-      if (activeFrame.pose.leftKneeAngleDeg !== null) {
-        drawAngleTag(
-          joints.leftKnee,
-          `LK ${activeFrame.pose.leftKneeAngleDeg.toFixed(0)}°`
-        );
-      }
-      if (activeFrame.pose.rightKneeAngleDeg !== null) {
-        drawAngleTag(
-          joints.rightKnee,
-          `RK ${activeFrame.pose.rightKneeAngleDeg.toFixed(0)}°`
-        );
-      }
       ctx.restore();
     }
   }, [
@@ -1201,11 +1011,9 @@ export const AnalyserWorkspace: React.FC = () => {
     activeFrame,
     showPose,
     showBall,
-    showGoalposts,
-    showCalLine,
-    calibration,
-    goalPostsNorm,
-    goalCalibration,
+    showGoalLine,
+    derivedCalibration,
+    goalPointsNorm,
     keypointConf,
   ]);
 
@@ -1235,31 +1043,14 @@ export const AnalyserWorkspace: React.FC = () => {
   };
 
   const peakBallPxS = report?.ballSummary.peakSpeedPxS ?? null;
-  const peakBallMs = pxPerSecToMPerSec(peakBallPxS, calibration);
-  const peakBallKmh = pxPerSecToKmPerH(peakBallPxS, calibration);
-
-  const knownLenNum = Number.parseFloat(knownLengthInput);
-  const post1LenNum = Number.parseFloat(post1LengthInput);
-  const post2LenNum = Number.parseFloat(post2LengthInput);
-  const hasRefReady =
-    referenceLabelInput.trim().length > 0 &&
-    calPoints.length === 2 &&
-    Number.isFinite(knownLenNum) &&
-    knownLenNum > 0;
-  const hasPostLengthsReady =
-    Number.isFinite(post1LenNum) &&
-    post1LenNum > 0 &&
-    Number.isFinite(post2LenNum) &&
-    post2LenNum > 0;
-  const postsPointsConsistent =
-    (goalPostsNorm.post1.length === 0 && goalPostsNorm.post2.length === 0) ||
-    (goalPostsNorm.post1.length === 2 && goalPostsNorm.post2.length === 2);
+  const peakBallMs = pxPerSecToMPerSec(peakBallPxS, derivedCalibration);
+  const peakBallKmh = pxPerSecToKmPerH(peakBallPxS, derivedCalibration);
   const readyToRecord =
-    cameraActive && sessionActive && Boolean(personSeed) && Boolean(ballSeed);
+    cameraActive && Boolean(twoPostGoalLine) && Boolean(ballSeed);
+  const boothResult = report?.boothResult ?? null;
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-[364px_minmax(0,1fr)] gap-6 items-start">
-      {/* Hidden offscreen elements for clean pixel extraction */}
       <video ref={liveVideoRef} muted playsInline className="hidden" />
       <canvas ref={rawFrameCanvasRef} className="hidden" />
 
@@ -1272,11 +1063,11 @@ export const AnalyserWorkspace: React.FC = () => {
               1. Stationary Live Camera
             </h2>
             <span className="text-xs text-slate-500 whitespace-nowrap">
-              Live recording only
+              Live feed only
             </span>
           </div>
           <p className="text-xs text-slate-600 leading-relaxed mb-3">
-            Mount the camera on a fixed tripod (USB webcam or smartphone via DroidCam / Iriun). Lock session parameters once, then select the person and ball centre before recording each kick (~1 s pre-kick).
+            Mount one stationary camera at the side of the goal. Set left post then right post, click the ball, and record one penalty kick per visitor.
           </p>
 
           {!cameraActive ? (
@@ -1328,15 +1119,23 @@ export const AnalyserWorkspace: React.FC = () => {
                     Start Recording Kick
                   </button>
                   <div className="flex items-center justify-between text-[11px] font-mono tabular-nums pt-0.5 text-slate-500">
-                    <span className={sessionActive ? 'text-emerald-700 font-medium' : 'text-slate-500'}>
-                      {sessionActive ? '✓ Session' : '○ Session'}
+                    <span
+                      className={
+                        twoPostGoalLine
+                          ? 'text-sky-700 font-medium'
+                          : 'text-slate-500'
+                      }
+                    >
+                      {twoPostGoalLine ? '✓ 2-Post Goal' : '○ 2-Post Goal'}
                     </span>
                     <span aria-hidden="true">·</span>
-                    <span className={personSeed ? 'text-amber-700 font-medium' : 'text-slate-500'}>
-                      {personSeed ? `✓ Person ${personCellLabel ?? ''}` : '○ Person'}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span className={ballSeed ? 'text-emerald-700 font-medium' : 'text-slate-500'}>
+                    <span
+                      className={
+                        ballSeed
+                          ? 'text-emerald-700 font-medium'
+                          : 'text-slate-500'
+                      }
+                    >
                       {ballSeed ? `✓ Ball ${ballCellLabel ?? ''}` : '○ Ball'}
                     </span>
                   </div>
@@ -1361,319 +1160,117 @@ export const AnalyserWorkspace: React.FC = () => {
           )}
         </section>
 
-        {/* Step 2: Session-Level Calibration (Fixed Throughout Session) */}
+        {/* Step 2: Two-Post Goal Line */}
         <section className="p-5">
           <div className="flex items-center justify-between gap-2 mb-2.5">
             <h2 className="text-sm font-semibold text-slate-900">
-              2. Session Calibration
+              2. Two-Post Goal Line
             </h2>
             <span
               className={`text-xs font-mono tabular-nums whitespace-nowrap ${
-                sessionActive ? 'text-emerald-700 font-semibold' : 'text-slate-500'
+                twoPostGoalLine ? 'text-sky-700 font-semibold' : 'text-slate-500'
               }`}
             >
-              {sessionActive ? '● Locked' : '○ Setup'}
+              {goalPointsNorm.length}/2 posts
             </span>
           </div>
 
-          {sessionActive ? (
-            <div className="space-y-3">
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Fixed across all visitors in this session. Click <span className="font-medium text-slate-800">Next Person</span> after each kick to recalibrate only Person &amp; Ball.
+          <p className="text-xs text-slate-600 leading-relaxed mb-3">
+            Click exactly two points on the frame: <span className="font-medium text-slate-900">left post, then right post (at the same height)</span>. Outcomes are strictly GOAL, WIDE, or MISS.
+          </p>
+
+          <div className="space-y-3">
+            <div>
+              <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                Goal width between posts (m)
+              </label>
+              <input
+                type="number"
+                step="0.05"
+                min="0.10"
+                value={goalWidthInput}
+                onChange={(e) => setGoalWidthInput(e.target.value)}
+                placeholder="2.00"
+                className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-md focus:outline-none focus:border-sky-600"
+              />
+              <p className="text-[11px] text-slate-500 mt-1">
+                Real distance in metres between left post and right post (`--goal-width`).
               </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setGoalLocked(false);
+                  setClickMode('goal');
+                }}
+                className={`inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
+                  clickMode === 'goal' && !goalLocked
+                    ? 'bg-sky-50 border-sky-600 text-sky-900'
+                    : 'bg-slate-100 border-transparent text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                {goalLocked ? (
+                  <>
+                    <Unlock className="w-3.5 h-3.5" />
+                    Redo Posts
+                  </>
+                ) : (
+                  <>
+                    <Lock className="w-3.5 h-3.5" />
+                    Click 2 Posts
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                disabled={goalPointsNorm.length === 0}
+                onClick={handleClearGoal}
+                className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap"
+              >
+                Clear Goal
+              </button>
+            </div>
+
+            {derivedCalibration && (
               <dl className="divide-y divide-slate-100 border-y border-slate-100 text-xs">
                 <div className="py-1.5 flex items-baseline justify-between gap-3">
-                  <dt className="text-slate-500">Reference</dt>
-                  <dd className="font-mono tabular-nums text-slate-900 text-right truncate">
-                    {referenceLabelInput} ({knownLengthInput} m)
-                  </dd>
-                </div>
-                {calibration && (
-                  <div className="py-1.5 flex items-baseline justify-between gap-3">
-                    <dt className="text-slate-500">Scale ratio</dt>
-                    <dd className="font-mono tabular-nums text-slate-900 text-right">
-                      {calibration.pixelToMetreRatio.toFixed(5)} m/px
-                    </dd>
-                  </div>
-                )}
-                <div className="py-1.5 flex items-baseline justify-between gap-3">
-                  <dt className="text-slate-500">Post 1 / Post 2</dt>
-                  <dd className="font-mono tabular-nums text-slate-900 text-right">
-                    {post1LengthInput} m · {post2LengthInput} m
+                  <dt className="text-slate-500">Goal line span</dt>
+                  <dd className="font-mono tabular-nums text-slate-900">
+                    {derivedCalibration.referenceLengthPx.toFixed(0)} px ·{' '}
+                    {derivedCalibration.knownLengthM.toFixed(2)} m
                   </dd>
                 </div>
                 <div className="py-1.5 flex items-baseline justify-between gap-3">
-                  <dt className="text-slate-500">Goal mouth</dt>
-                  <dd className="font-mono tabular-nums text-right text-slate-700">
-                    {goalCalibration ? '2 posts calibrated' : 'Lengths only'}
+                  <dt className="text-slate-500">Scale ratio</dt>
+                  <dd className="font-mono tabular-nums text-slate-900">
+                    {derivedCalibration.pixelToMetreRatio.toFixed(5)} m/px
                   </dd>
                 </div>
               </dl>
+            )}
 
-              <button
-                type="button"
-                onClick={handleEndSession}
-                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap"
-              >
-                <Unlock className="w-3.5 h-3.5" />
-                End Session &amp; Unlock
-              </button>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Set once for the whole session: click the Reference Object (2 pts), optionally mark Goalpost 1 &amp; 2, enter physical lengths, then start.
+            {goalError && (
+              <p className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded p-2">
+                {goalError}
               </p>
-
-              {/* Session Click Mode Selector */}
-              <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-md">
-                <button
-                  type="button"
-                  onClick={() => setClickMode('calibrate')}
-                  className={`px-2 py-1.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
-                    clickMode === 'calibrate'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  Ref ({calPoints.length}/2)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setClickMode('post1')}
-                  className={`px-2 py-1.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
-                    clickMode === 'post1'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  Post 1 ({goalPostsNorm.post1.length}/2)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setClickMode('post2')}
-                  className={`px-2 py-1.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
-                    clickMode === 'post2'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  Post 2 ({goalPostsNorm.post2.length}/2)
-                </button>
-              </div>
-
-              {/* Single Unified Session Length & Label Inputs */}
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                    Reference Object
-                  </label>
-                  <input
-                    type="text"
-                    value={referenceLabelInput}
-                    onChange={(e) => setReferenceLabelInput(e.target.value)}
-                    placeholder="e.g. 1m tape"
-                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-emerald-600"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                    Known Length (m)
-                  </label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0.01"
-                    value={knownLengthInput}
-                    onChange={(e) => setKnownLengthInput(e.target.value)}
-                    placeholder="e.g. 1.00"
-                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-md focus:outline-none focus:border-emerald-600"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                    Post 1 Length (m)
-                  </label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0.01"
-                    value={post1LengthInput}
-                    onChange={(e) => setPost1LengthInput(e.target.value)}
-                    placeholder="e.g. 2.44"
-                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-md focus:outline-none focus:border-sky-600"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                    Post 2 Length (m)
-                  </label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0.01"
-                    value={post2LengthInput}
-                    onChange={(e) => setPost2LengthInput(e.target.value)}
-                    placeholder="e.g. 2.44"
-                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-md focus:outline-none focus:border-sky-600"
-                  />
-                </div>
-              </div>
-
-              {/* Active Session Mode Controls */}
-              {clickMode === 'calibrate' && (
-                <div className="space-y-2">
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      disabled={calPoints.length !== 2}
-                      onClick={handleApplyCalibration}
-                      className="flex-1 px-3 py-1.5 text-xs font-medium text-slate-800 bg-slate-100 rounded-md hover:bg-slate-200 transition-colors disabled:opacity-40 whitespace-nowrap"
-                    >
-                      Preview Scale
-                    </button>
-                    <button
-                      type="button"
-                      disabled={calPoints.length === 0 && !calibration}
-                      onClick={handleClearCalibration}
-                      className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 rounded-md hover:bg-slate-200 transition-colors disabled:opacity-40 whitespace-nowrap"
-                    >
-                      Clear Ref
-                    </button>
-                  </div>
-                  {calError && <p className="text-xs text-rose-700">{calError}</p>}
-                  {calibration && (
-                    <div className="text-[11px] text-slate-600 space-y-1">
-                      <div className="flex justify-between font-mono tabular-nums text-slate-800">
-                        <span className="text-slate-500 font-sans">Scale ratio</span>
-                        <span>{calibration.pixelToMetreRatio.toFixed(5)} m/px</span>
-                      </div>
-                      <p className="text-amber-800 bg-amber-50 border border-amber-200 rounded p-2 leading-relaxed">
-                        {PERSPECTIVE_LIMITATION_NOTE}
-                      </p>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {(clickMode === 'post1' || clickMode === 'post2') && (
-                <div className="space-y-2">
-                  <div className="grid grid-cols-3 gap-1.5">
-                    <button
-                      type="button"
-                      disabled={goalPostsNorm.post1.length === 0}
-                      onClick={() => handleClearPost('post1')}
-                      className="px-2 py-1.5 text-[11px] font-medium text-slate-700 bg-slate-100 rounded hover:bg-slate-200 disabled:opacity-40 whitespace-nowrap"
-                    >
-                      Clear Post 1
-                    </button>
-                    <button
-                      type="button"
-                      disabled={goalPostsNorm.post2.length === 0}
-                      onClick={() => handleClearPost('post2')}
-                      className="px-2 py-1.5 text-[11px] font-medium text-slate-700 bg-slate-100 rounded hover:bg-slate-200 disabled:opacity-40 whitespace-nowrap"
-                    >
-                      Clear Post 2
-                    </button>
-                    <button
-                      type="button"
-                      disabled={
-                        goalPostsNorm.post1.length === 0 &&
-                        goalPostsNorm.post2.length === 0
-                      }
-                      onClick={handleClearGoal}
-                      className="px-2 py-1.5 text-[11px] font-medium text-slate-600 bg-slate-100 rounded hover:bg-slate-200 disabled:opacity-40 whitespace-nowrap"
-                    >
-                      Clear Both
-                    </button>
-                  </div>
-                  <p
-                    className={`text-[11px] rounded p-2 leading-relaxed font-mono tabular-nums border ${
-                      goalStatus.isError
-                        ? 'text-rose-700 bg-rose-50 border-rose-200'
-                        : goalCalibration
-                          ? 'text-sky-900 bg-sky-50 border-sky-200'
-                          : 'text-slate-600 bg-slate-50 border-slate-200 font-sans'
-                    }`}
-                  >
-                    {goalStatus.message}
-                  </p>
-                </div>
-              )}
-
-              {/* Readiness Checklist + Start Session Button */}
-              <div className="pt-2 border-t border-slate-100 space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] font-mono tabular-nums text-slate-500">
-                  <span className={hasRefReady ? 'text-emerald-700 font-medium' : ''}>
-                    {hasRefReady ? '✓ Ref & Length' : '○ Ref & Length'}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span className={hasPostLengthsReady ? 'text-emerald-700 font-medium' : ''}>
-                    {hasPostLengthsReady ? '✓ Post 1 & 2 m' : '○ Post 1 & 2 m'}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span
-                    className={
-                      !postsPointsConsistent || goalStatus.isError
-                        ? 'text-rose-700 font-medium'
-                        : goalCalibration
-                          ? 'text-sky-700 font-medium'
-                          : ''
-                    }
-                  >
-                    {goalCalibration
-                      ? '✓ 2 Posts'
-                      : postsPointsConsistent
-                        ? '○ Posts opt.'
-                        : '▲ Finish posts'}
-                  </span>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleStartSession}
-                  className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors whitespace-nowrap"
-                >
-                  <Lock className="w-3.5 h-3.5" />
-                  Start Session &amp; Lock Calibration
-                </button>
-              </div>
-            </div>
-          )}
-
-          {sessionError && (
-            <p className="mt-3 text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded p-2.5 leading-relaxed">
-              {sessionError}
-            </p>
-          )}
+            )}
+          </div>
         </section>
 
-        {/* Step 3: Individual-Level Calibration (Recalibrated Per Person) */}
+        {/* Step 3: Click Ball (& Optional Kicker) */}
         <section className="p-5">
           <div className="flex items-center justify-between gap-2 mb-2.5">
             <h2 className="text-sm font-semibold text-slate-900">
-              3. Individual Calibration
+              3. Ball &amp; Visitor Setup
             </h2>
             <span className="text-xs text-slate-500 whitespace-nowrap">
-              Per person
+              Per visitor
             </span>
           </div>
 
           <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-md mb-3">
-            <button
-              type="button"
-              onClick={() => setClickMode('person')}
-              className={`px-2 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
-                clickMode === 'person'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Select Person
-            </button>
             <button
               type="button"
               onClick={() => setClickMode('ball')}
@@ -1683,27 +1280,39 @@ export const AnalyserWorkspace: React.FC = () => {
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Select Ball
+              Click Ball (Req.)
+            </button>
+            <button
+              type="button"
+              onClick={() => setClickMode('person')}
+              className={`px-2 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                clickMode === 'person'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Kicker (Opt.)
             </button>
           </div>
 
-          {/* At-a-glance status for both Person and Ball */}
           <dl className="divide-y divide-slate-100 border-y border-slate-100 text-xs mb-3">
             <div className="py-2 flex items-center justify-between gap-2">
-              <dt className="text-slate-600">Person (kicker)</dt>
+              <dt className="text-slate-600">Ball</dt>
               <dd className="flex items-center gap-2 font-mono tabular-nums">
-                <span className={personSeed ? 'text-amber-700 font-medium' : 'text-slate-400'}>
-                  {personSeed ? `✓ Cell ${personCellLabel}` : '○ Not set'}
+                <span
+                  className={
+                    ballSeed ? 'text-emerald-700 font-medium' : 'text-slate-400'
+                  }
+                >
+                  {ballSeed ? `✓ Cell ${ballCellLabel}` : '○ Not set'}
                 </span>
-                {personSeed && (
+                {ballSeed && (
                   <button
                     type="button"
                     onClick={() => {
-                      setPersonSeed(null);
-                      setPersonCellLabel(null);
-                      setPersonStatus(
-                        'Person cleared. Click the person (kicker) on the gridded camera frame.'
-                      );
+                      setBallSeed(null);
+                      setBallCellLabel(null);
+                      setBallStatus('Ball cleared. Click on the ball.');
                     }}
                     className="font-sans text-[11px] text-slate-500 hover:text-slate-900 underline"
                   >
@@ -1713,20 +1322,21 @@ export const AnalyserWorkspace: React.FC = () => {
               </dd>
             </div>
             <div className="py-2 flex items-center justify-between gap-2">
-              <dt className="text-slate-600">Ball centre</dt>
+              <dt className="text-slate-600">Kicker (optional)</dt>
               <dd className="flex items-center gap-2 font-mono tabular-nums">
-                <span className={ballSeed ? 'text-emerald-700 font-medium' : 'text-slate-400'}>
-                  {ballSeed ? `✓ Cell ${ballCellLabel}` : '○ Not set'}
+                <span
+                  className={
+                    personSeed ? 'text-amber-700 font-medium' : 'text-slate-400'
+                  }
+                >
+                  {personSeed ? `✓ Cell ${personCellLabel}` : '○ Auto'}
                 </span>
-                {ballSeed && (
+                {personSeed && (
                   <button
                     type="button"
                     onClick={() => {
-                      setBallSeed(null);
-                      setBallCellLabel(null);
-                      setBallStatus(
-                        'Ball centre cleared. Click the ball centre on the gridded camera frame.'
-                      );
+                      setPersonSeed(null);
+                      setPersonCellLabel(null);
                     }}
                     className="font-sans text-[11px] text-slate-500 hover:text-slate-900 underline"
                   >
@@ -1738,21 +1348,17 @@ export const AnalyserWorkspace: React.FC = () => {
           </dl>
 
           <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded p-2.5 leading-relaxed">
-            {clickMode === 'person'
-              ? personStatus
-              : clickMode === 'ball'
-                ? ballStatus
-                : 'Switch to Select Person or Select Ball to mark this visitor on the gridded camera frame.'}
+            {ballStatus}
           </p>
         </section>
 
-        {/* Step 4: Analyse Single Kick & Next Person */}
+        {/* Step 4: Analyse & Result Screen Options */}
         <section className="p-5">
           <h2 className="text-sm font-semibold text-slate-900 mb-3">
-            4. Analyse &amp; Next Person
+            4. Analyse &amp; Next Visitor
           </h2>
 
-          <div className="grid grid-cols-2 gap-3 mb-4">
+          <div className="grid grid-cols-2 gap-3 mb-3">
             <div>
               <label className="block text-[11px] font-medium text-slate-600 mb-1">
                 Sample Rate
@@ -1783,27 +1389,34 @@ export const AnalyserWorkspace: React.FC = () => {
             </div>
           </div>
 
+          <label className="flex items-center justify-between gap-2 py-2 px-2.5 mb-3 rounded-md border border-slate-200 bg-slate-50 text-xs text-slate-700 cursor-pointer">
+            <span>Show daily rank on GOAL (#N of M)</span>
+            <input
+              type="checkbox"
+              checked={showRankToday}
+              onChange={(e) => setShowRankToday(e.target.checked)}
+              className="accent-emerald-600"
+            />
+          </label>
+
           <div className="space-y-2">
             <button
               type="button"
-              disabled={!videoUrl || !personSeed || !ballSeed || isAnalysing}
+              disabled={!videoUrl || !twoPostGoalLine || !ballSeed || isAnalysing}
               onClick={handleRunAnalysis}
               className="w-full px-4 py-2.5 text-xs font-semibold text-white bg-emerald-600 rounded-md hover:bg-emerald-700 transition-colors disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
             >
-              {isAnalysing ? 'Analysing Recorded Kick...' : 'Analyse Penalty Kick'}
+              {isAnalysing ? 'Analysing Penalty Kick...' : 'Analyse Penalty Kick'}
             </button>
 
             <button
               type="button"
-              onClick={handleNextPerson}
+              onClick={handleNextVisitor}
               className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-md hover:bg-slate-200 transition-colors whitespace-nowrap"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              Next Person (Recalibrate Person &amp; Ball)
+              Next Visitor (Keep Goal Line)
             </button>
-            <p className="text-[11px] text-slate-500 leading-relaxed">
-              Retains locked Reference Object, Known Length, and Post 1 &amp; 2 lengths; clears only Person and Ball centre.
-            </p>
           </div>
 
           {analysisProgress && (
@@ -1814,7 +1427,8 @@ export const AnalyserWorkspace: React.FC = () => {
                 </span>
                 <span>
                   {Math.round(
-                    (analysisProgress.current / Math.max(1, analysisProgress.total)) *
+                    (analysisProgress.current /
+                      Math.max(1, analysisProgress.total)) *
                       100
                   )}
                   %
@@ -1843,21 +1457,13 @@ export const AnalyserWorkspace: React.FC = () => {
         </section>
       </aside>
 
-      {/* MAIN GRIDDED CAMERA FRAME PANE & TELEMETRY STAGE */}
+      {/* MAIN GRIDDED CAMERA FRAME & RESULT STAGE */}
       <div className="space-y-6 min-w-0">
         <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 border-b border-slate-200 bg-slate-50/70">
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
               <span className="font-semibold text-slate-900">
                 {videoUrl ? 'Recorded Kick Replay' : 'Gridded Camera Frame'}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span
-                className={`font-mono tabular-nums ${
-                  sessionActive ? 'text-emerald-700 font-medium' : 'text-slate-500'
-                }`}
-              >
-                {sessionActive ? 'Session Active' : 'Session Setup'}
               </span>
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">
@@ -1893,11 +1499,11 @@ export const AnalyserWorkspace: React.FC = () => {
                 <label className="inline-flex items-center gap-1.5 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={showPose}
-                    onChange={(e) => setShowPose(e.target.checked)}
-                    className="accent-emerald-600"
+                    checked={showGoalLine}
+                    onChange={(e) => setShowGoalLine(e.target.checked)}
+                    className="accent-sky-600"
                   />
-                  Skeleton
+                  Goal Line
                 </label>
                 <label className="inline-flex items-center gap-1.5 cursor-pointer">
                   <input
@@ -1911,26 +1517,16 @@ export const AnalyserWorkspace: React.FC = () => {
                 <label className="inline-flex items-center gap-1.5 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={showGoalposts}
-                    onChange={(e) => setShowGoalposts(e.target.checked)}
-                    className="accent-sky-600"
-                  />
-                  Goalposts
-                </label>
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={showCalLine}
-                    onChange={(e) => setShowCalLine(e.target.checked)}
+                    checked={showPose}
+                    onChange={(e) => setShowPose(e.target.checked)}
                     className="accent-emerald-600"
                   />
-                  Calibration
+                  Skeleton
                 </label>
               </div>
             )}
           </div>
 
-          {/* Clickable Gridded Camera Frame Pane OR Recorded Clip Replay */}
           {!videoUrl ? (
             <div className="relative bg-slate-950 w-full flex items-center justify-center overflow-hidden">
               <canvas
@@ -1948,10 +1544,10 @@ export const AnalyserWorkspace: React.FC = () => {
               {!cameraActive && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-6 bg-slate-950/55">
                   <p className="text-sm font-semibold text-white">
-                    Gridded Camera Frame Pane
+                    Live Two-Post Penalty Booth
                   </p>
                   <p className="text-xs text-slate-300 mt-1.5 max-w-md leading-relaxed">
-                    Activate your stationary camera to display the live feed inside this 12×8 grid. Lock session parameters once, then click the person and ball centre for each kick.
+                    Activate your stationary camera, click left post then right post (at the same height), click the ball, and record a kick to view the score breakdown, speed word, and coaching tip.
                   </p>
                   <button
                     type="button"
@@ -1972,19 +1568,17 @@ export const AnalyserWorkspace: React.FC = () => {
 
               {cameraActive && !isRecording && (
                 <div className="absolute bottom-3 left-3 bg-slate-950/85 text-white text-xs px-3 py-1.5 rounded font-mono pointer-events-none">
-                  {clickMode === 'person'
-                    ? personSeed
-                      ? `Person locked (${personCellLabel}) — click on the grid to re-select`
-                      : 'Click directly on the person (kicker) inside the grid'
+                  {clickMode === 'goal'
+                    ? goalPointsNorm.length === 0
+                      ? 'SET GOAL: Click LEFT post (same height as right post)'
+                      : goalPointsNorm.length === 1
+                        ? 'SET GOAL: Click RIGHT post (same height as left post)'
+                        : 'Goal line locked — switch to Click Ball'
                     : clickMode === 'ball'
                       ? ballSeed
-                        ? `Ball centre locked (${ballCellLabel}) — click anywhere on the grid to re-select`
-                        : 'Click directly on the ball centre inside the grid'
-                      : clickMode === 'post1'
-                        ? `Goalpost 1 — click point ${goalPostsNorm.post1.length < 2 ? goalPostsNorm.post1.length + 1 : 1} of 2 (bottom & top)`
-                        : clickMode === 'post2'
-                          ? `Goalpost 2 — click point ${goalPostsNorm.post2.length < 2 ? goalPostsNorm.post2.length + 1 : 1} of 2 (bottom & top)`
-                          : `Reference Object — click point ${calPoints.length < 2 ? calPoints.length + 1 : 1} of 2`}
+                        ? `Ball locked (${ballCellLabel}) — click to re-select or Start Recording`
+                        : 'Click on the ball inside the gridded camera frame'
+                      : 'Optional: click the kicker for 2D pose tracking'}
                 </div>
               )}
             </div>
@@ -2018,7 +1612,6 @@ export const AnalyserWorkspace: React.FC = () => {
             </div>
           )}
 
-          {/* Playback scrubber bar when a live kick has been recorded */}
           {videoUrl && videoMeta && (
             <div className="flex items-center gap-3 px-5 py-3 border-t border-slate-200 bg-white">
               <button
@@ -2067,362 +1660,210 @@ export const AnalyserWorkspace: React.FC = () => {
           )}
         </section>
 
-        {/* Exhibition Scorecard & Extracted Measurements */}
-        {report ? (
+        {/* BOOTH RESULT SCREEN & TELEMETRY */}
+        {report && boothResult ? (
           <>
-            {/* Perspective Goal Detection Verdict Panel */}
-            <section className="bg-white border border-slate-200 rounded-lg p-5">
-              <div className="flex flex-wrap items-start justify-between gap-4">
-                <div className="space-y-1.5 min-w-0 flex-1">
+            {/* Visitor-Facing Result Panel (GOAL / WIDE / MISS only) */}
+            <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+              <div className="px-6 py-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-6">
+                <div className="space-y-1.5">
                   <div className="flex flex-wrap items-center gap-2.5">
-                    {report.goalDetection.status === 'GOAL' && (
+                    {boothResult.verdict === 'GOAL' ? (
                       <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-                    )}
-                    {report.goalDetection.status === 'NO_GOAL' && (
-                      <XCircle className="w-5 h-5 text-rose-600 shrink-0" />
-                    )}
-                    {report.goalDetection.status === 'UNCERTAIN' && (
-                      <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />
-                    )}
-                    {report.goalDetection.status === 'NOT_CALIBRATED' && (
-                      <Info className="w-5 h-5 text-slate-400 shrink-0" />
+                    ) : (
+                      <XCircle
+                        className={`w-5 h-5 shrink-0 ${
+                          boothResult.verdict === 'WIDE'
+                            ? 'text-amber-600'
+                            : 'text-rose-600'
+                        }`}
+                      />
                     )}
                     <h3
-                      className={`text-base font-semibold tracking-tight ${
-                        report.goalDetection.status === 'GOAL'
+                      className={`text-2xl font-bold tracking-tight ${
+                        boothResult.verdict === 'GOAL'
                           ? 'text-emerald-700'
-                          : report.goalDetection.status === 'NO_GOAL'
-                            ? 'text-rose-700'
-                            : report.goalDetection.status === 'UNCERTAIN'
-                              ? 'text-amber-700'
-                              : 'text-slate-800'
+                          : boothResult.verdict === 'WIDE'
+                            ? 'text-amber-700'
+                            : 'text-rose-700'
                       }`}
                     >
-                      {report.goalDetection.status === 'GOAL'
-                        ? 'GOAL'
-                        : report.goalDetection.status === 'NO_GOAL'
-                          ? 'NO GOAL'
-                          : report.goalDetection.status === 'UNCERTAIN'
-                            ? 'UNCERTAIN'
-                            : 'Goalposts Not Calibrated'}
+                      {boothResult.verdict === 'GOAL'
+                        ? 'GOAL!'
+                        : boothResult.verdict}
                     </h3>
-                    {report.goalDetection.spotLabel && (
-                      <span className="text-xs font-medium text-slate-700">
-                        · {report.goalDetection.spotLabel}
-                      </span>
-                    )}
-                    <span className="text-xs font-mono tabular-nums text-slate-500">
-                      · Confidence {report.goalDetection.confidence}
+                    <span className="text-slate-300" aria-hidden="true">
+                      ·
                     </span>
-                    {report.goalDetection.crossingFrame !== null && (
-                      <span className="text-xs font-mono tabular-nums text-slate-500">
-                        · Frame {report.goalDetection.crossingFrame}
-                      </span>
-                    )}
+                    <span className="text-sm font-semibold tracking-wide text-slate-900">
+                      {boothResult.rankTitle}
+                    </span>
+                    {showRankToday &&
+                      boothResult.verdict === 'GOAL' &&
+                      boothResult.rankTodayText && (
+                        <>
+                          <span className="text-slate-300" aria-hidden="true">
+                            ·
+                          </span>
+                          <span className="text-xs font-mono font-semibold tabular-nums text-emerald-700">
+                            {boothResult.rankTodayText}
+                          </span>
+                        </>
+                      )}
                   </div>
-                  <p className="text-xs text-slate-600 leading-relaxed">
-                    {report.goalDetection.reason}
+
+                  {/* Speed + Speed Word | Placement detail line */}
+                  <p className="text-sm font-mono tabular-nums text-slate-800">
+                    {boothResult.speedKmh.toFixed(0)} km/h - {boothResult.speedWord} |{' '}
+                    {boothResult.detailLabel}
                   </p>
                 </div>
 
-                {report.goalDetection.crossingUV && (
-                  <div className="text-right font-mono tabular-nums text-xs text-slate-500 shrink-0">
-                    <div>
-                      u={report.goalDetection.crossingUV.x.toFixed(2)} · v=
-                      {report.goalDetection.crossingUV.y.toFixed(2)}
-                    </div>
-                    {report.goalDetection.entryMode && (
-                      <div className="text-[11px] text-slate-400 mt-0.5">
-                        {report.goalDetection.entryMode}
-                      </div>
-                    )}
+                {/* Main Score + Sub-scores directly underneath */}
+                <div className="text-right">
+                  <div className="flex items-baseline justify-end gap-1.5">
+                    <span className="text-4xl font-mono font-bold tabular-nums text-slate-900">
+                      {boothResult.breakdown.score}
+                    </span>
+                    <span className="text-xs font-mono text-slate-400">/ 100</span>
                   </div>
+                  <div className="mt-1 flex items-center justify-end gap-2 text-xs font-mono tabular-nums text-slate-600">
+                    <span>Result {boothResult.breakdown.outcome}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>Power {boothResult.breakdown.power}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>Placement {boothResult.breakdown.accuracy}</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Score Sub-bars (Result, Power, Placement) */}
+              <div className="px-6 py-4 grid grid-cols-1 sm:grid-cols-3 gap-5 border-b border-slate-200 bg-slate-50/50">
+                {[
+                  { label: 'Result', value: boothResult.breakdown.outcome },
+                  { label: 'Power', value: boothResult.breakdown.power },
+                  { label: 'Placement', value: boothResult.breakdown.accuracy },
+                ].map((sub) => (
+                  <div key={sub.label}>
+                    <div className="flex items-baseline justify-between text-xs mb-1.5">
+                      <span className="font-medium text-slate-700">{sub.label}</span>
+                      <span className="font-mono font-semibold tabular-nums text-slate-900">
+                        {sub.value} / 100
+                      </span>
+                    </div>
+                    <div className="h-1.5 bg-slate-200 rounded overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-200 ${
+                          boothResult.verdict === 'GOAL'
+                            ? 'bg-emerald-600'
+                            : boothResult.verdict === 'WIDE'
+                              ? 'bg-amber-500'
+                              : 'bg-slate-600'
+                        }`}
+                        style={{ width: `${sub.value}%` }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Coaching Tip Row (shown on every result screen) */}
+              <div className="px-6 py-3.5 bg-white flex flex-wrap items-baseline justify-between gap-3">
+                <p className="text-xs text-slate-700 leading-relaxed">
+                  <span className="font-semibold text-slate-900 mr-2">Tip:</span>
+                  {boothResult.tipLine}
+                </p>
+                {boothResult.crossingFrame !== null && (
+                  <span className="text-[11px] font-mono tabular-nums text-slate-500 whitespace-nowrap">
+                    Crossing frame {boothResult.crossingFrame}
+                    {boothResult.tAlongLine !== null
+                      ? ` · t=${boothResult.tAlongLine.toFixed(2)}`
+                      : ''}
+                  </span>
                 )}
               </div>
-
-              {report.goalDetection.limitations.length > 0 && (
-                <details className="mt-3 pt-3 border-t border-slate-100 text-[11px] text-slate-500">
-                  <summary className="cursor-pointer font-medium text-slate-600 hover:text-slate-900 select-none">
-                    Single-camera depth caveats ({report.goalDetection.limitations.length})
-                  </summary>
-                  <ul className="mt-2 space-y-1 list-disc pl-4 leading-relaxed">
-                    {report.goalDetection.limitations.map((lim, idx) => (
-                      <li key={idx}>{lim}</li>
-                    ))}
-                  </ul>
-                </details>
-              )}
             </section>
 
-            <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-              <div className="bg-white border border-slate-200 rounded-lg p-4">
-                <p className="text-xs text-slate-500">
-                  Prototype Performance Index
-                </p>
-                <div className="mt-1.5 flex items-baseline gap-1.5">
-                  <span className="text-3xl font-mono font-semibold tabular-nums text-slate-900">
-                    {report.scorecard.overallScore !== null
-                      ? report.scorecard.overallScore
-                      : '—'}
-                  </span>
-                  <span className="text-xs font-mono text-slate-400">/ 100</span>
-                </div>
-                <p className="text-xs text-slate-500 mt-2 font-mono tabular-nums">
-                  Form {report.scorecard.formScore ?? '—'} · Tech{' '}
-                  {report.scorecard.techniqueScore ?? '—'} · Power{' '}
-                  {report.scorecard.powerScore ?? '—'}
-                </p>
-              </div>
-
-              <div className="bg-white border border-slate-200 rounded-lg p-4">
-                <p className="text-xs text-slate-500">Peak Ball Speed</p>
-                <div className="mt-1.5 flex items-baseline gap-1.5">
-                  <span className="text-3xl font-mono font-semibold tabular-nums text-emerald-700">
-                    {peakBallKmh !== null
-                      ? peakBallKmh.toFixed(1)
-                      : peakBallPxS !== null
-                        ? peakBallPxS.toFixed(0)
-                        : '—'}
-                  </span>
-                  <span className="text-xs font-mono text-slate-400">
-                    {peakBallKmh !== null ? 'km/h' : 'px/s'}
-                  </span>
-                </div>
-                <p className="text-xs text-slate-500 mt-2 font-mono tabular-nums">
-                  {peakBallKmh !== null && peakBallMs !== null && peakBallPxS !== null
-                    ? `${peakBallMs.toFixed(2)} m/s · ${peakBallPxS.toFixed(0)} px/s`
-                    : peakBallPxS !== null
-                      ? 'Uncalibrated · km/h omitted'
-                      : 'Ball track not locked'}
-                </p>
-              </div>
-
-              <div className="bg-white border border-slate-200 rounded-lg p-4">
-                <p className="text-xs text-slate-500">Kicking &amp; Support Leg</p>
-                <div className="mt-1.5 flex items-baseline gap-1.5">
-                  <span className="text-2xl font-semibold text-slate-900 capitalize">
-                    {report.poseSummary.kickingLeg ?? 'Undetermined'}
-                  </span>
-                  <span className="text-xs text-slate-500">kicking</span>
-                </div>
-                <p className="text-xs text-slate-500 mt-2">
-                  Supporting:{' '}
-                  <span className="capitalize text-slate-700 font-medium">
-                    {report.poseSummary.supportingLeg ?? '—'}
-                  </span>
-                  {' · '}Detected empirically
-                </p>
-              </div>
-
-              <div className="bg-white border border-slate-200 rounded-lg p-4">
-                <p className="text-xs text-slate-500">Kicking Foot Peak Speed</p>
-                <div className="mt-1.5 flex items-baseline gap-1.5">
-                  <span className="text-3xl font-mono font-semibold tabular-nums text-slate-900">
-                    {report.poseSummary.kickingFootPeakSpeedPxS !== null
-                      ? report.poseSummary.kickingFootPeakSpeedPxS.toFixed(0)
-                      : '—'}
-                  </span>
-                  <span className="text-xs font-mono text-slate-400">px/s</span>
-                </div>
-                <p className="text-xs text-slate-500 mt-2">
-                  Measured separately from ball speed
-                </p>
-              </div>
-            </section>
-
+            {/* Telemetry Chart */}
             <KinematicsChart
               frames={report.frames}
-              calibration={calibration}
+              calibration={derivedCalibration}
               kickingLeg={report.poseSummary.kickingLeg}
               activeTimeSec={currentTimeSec}
               onSelectTime={seekTo}
             />
 
-            <section className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-              <div className="bg-white border border-slate-200 rounded-lg p-5">
-                <h3 className="text-sm font-semibold text-slate-900 mb-3">
-                  Extracted 2D Measurements
-                </h3>
-                <table className="w-full text-xs">
-                  <tbody className="divide-y divide-slate-100">
-                    <tr>
-                      <td className="py-2 text-slate-500">Tracked ball frames</td>
-                      <td className="py-2 text-right font-mono tabular-nums text-slate-900">
-                        {report.ballSummary.detectedFrames} /{' '}
-                        {report.ballSummary.totalProcessedFrames} frames
-                      </td>
-                    </tr>
-                    <tr>
-                      <td className="py-2 text-slate-500">Mean ball speed</td>
-                      <td className="py-2 text-right font-mono tabular-nums text-slate-900">
-                        {report.ballSummary.meanSpeedPxS !== null
-                          ? `${report.ballSummary.meanSpeedPxS.toFixed(1)} px/s`
+            {/* Extracted 2D Measurements */}
+            <section className="bg-white border border-slate-200 rounded-lg p-5">
+              <h3 className="text-sm font-semibold text-slate-900 mb-3">
+                Extracted Kick Measurements
+              </h3>
+              <table className="w-full text-xs">
+                <tbody className="divide-y divide-slate-100">
+                  <tr>
+                    <td className="py-2 text-slate-500">Outcome &amp; placement</td>
+                    <td className="py-2 text-right font-mono tabular-nums text-slate-900">
+                      {boothResult.verdict} · {boothResult.detailLabel}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="py-2 text-slate-500">Peak ball speed</td>
+                    <td className="py-2 text-right font-mono tabular-nums text-slate-900">
+                      {peakBallKmh !== null && peakBallMs !== null
+                        ? `${peakBallKmh.toFixed(1)} km/h (${boothResult.speedWord}) · ${peakBallMs.toFixed(2)} m/s`
+                        : peakBallPxS !== null
+                          ? `${peakBallPxS.toFixed(0)} px/s`
                           : '—'}
-                      </td>
-                    </tr>
-                    <tr>
-                      <td className="py-2 text-slate-500">Ball path length</td>
-                      <td className="py-2 text-right font-mono tabular-nums text-slate-900">
-                        {report.ballSummary.totalPathLengthPx.toFixed(1)} px
-                      </td>
-                    </tr>
-                    <tr>
-                      <td className="py-2 text-slate-500">Torso inclination (2D mean / max)</td>
-                      <td className="py-2 text-right font-mono tabular-nums text-slate-900">
-                        {report.poseSummary.meanTorsoInclinationDeg !== null
-                          ? `${report.poseSummary.meanTorsoInclinationDeg.toFixed(1)}° / ${report.poseSummary.maxTorsoInclinationDeg?.toFixed(1)}°`
-                          : '—'}
-                      </td>
-                    </tr>
-                    <tr>
-                      <td className="py-2 text-slate-500">Left knee angle (min – max)</td>
-                      <td className="py-2 text-right font-mono tabular-nums text-slate-900">
-                        {report.poseSummary.leftKneeMinDeg !== null
-                          ? `${report.poseSummary.leftKneeMinDeg.toFixed(0)}° – ${report.poseSummary.leftKneeMaxDeg?.toFixed(0)}°`
-                          : '—'}
-                      </td>
-                    </tr>
-                    <tr>
-                      <td className="py-2 text-slate-500">Right knee angle (min – max)</td>
-                      <td className="py-2 text-right font-mono tabular-nums text-slate-900">
-                        {report.poseSummary.rightKneeMinDeg !== null
-                          ? `${report.poseSummary.rightKneeMinDeg.toFixed(0)}° – ${report.poseSummary.rightKneeMaxDeg?.toFixed(0)}°`
-                          : '—'}
-                      </td>
-                    </tr>
-                    <tr>
-                      <td className="py-2 text-slate-500">Supporting knee (mean)</td>
-                      <td className="py-2 text-right font-mono tabular-nums text-slate-900">
-                        {report.poseSummary.supportingKneeMeanDeg !== null
-                          ? `${report.poseSummary.supportingKneeMeanDeg.toFixed(1)}°`
-                          : '—'}
-                      </td>
-                    </tr>
-                    <tr>
-                      <td className="py-2 text-slate-500">Perspective goal check</td>
-                      <td className="py-2 text-right font-mono tabular-nums text-slate-900">
-                        {report.goalDetection.status}
-                        {report.goalDetection.spotLabel
-                          ? ` (${report.goalDetection.spotLabel})`
-                          : ''}
-                      </td>
-                    </tr>
-                    {calibration && (
-                      <tr>
-                        <td className="py-2 text-slate-500">Session reference scale</td>
-                        <td className="py-2 text-right font-mono tabular-nums text-slate-900">
-                          {calibration.referenceLabel} ({calibration.knownLengthM.toFixed(2)} m ·{' '}
-                          {calibration.pixelToMetreRatio.toFixed(5)} m/px)
-                        </td>
-                      </tr>
-                    )}
-                    {hasPostLengthsReady && (
-                      <tr>
-                        <td className="py-2 text-slate-500">Session post lengths</td>
-                        <td className="py-2 text-right font-mono tabular-nums text-slate-900">
-                          P1 {post1LenNum.toFixed(2)} m · P2 {post2LenNum.toFixed(2)} m
-                        </td>
-                      </tr>
-                    )}
-                    {personCellLabel && (
-                      <tr>
-                        <td className="py-2 text-slate-500">Selected person target</td>
-                        <td className="py-2 text-right font-mono tabular-nums text-slate-900">
-                          Cell {personCellLabel}
-                        </td>
-                      </tr>
-                    )}
-                    {goalCalibration && (() => {
-                      const g = getGoalGeometrySummary(
-                        goalCalibration,
-                        report.width,
-                        report.height
-                      );
-                      return (
-                        <tr>
-                          <td className="py-2 text-slate-500">Goalpost perspective ratio</td>
-                          <td className="py-2 text-right font-mono tabular-nums text-slate-900">
-                            {g.perspectiveHeightRatio.toFixed(2)}× (P1 {g.post1HeightPx.toFixed(0)} px · P2 {g.post2HeightPx.toFixed(0)} px)
-                          </td>
-                        </tr>
-                      );
-                    })()}
-                    <tr>
-                      <td className="py-2 text-slate-500">Browser analysis runtime</td>
-                      <td className="py-2 text-right font-mono tabular-nums text-slate-900">
-                        {report.processingTimeSec.toFixed(2)} s ({report.frames.length}{' '}
-                        frames)
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-
-              <div className="bg-white border border-slate-200 rounded-lg p-5 flex flex-col justify-between">
-                <div>
-                  <h3 className="text-sm font-semibold text-slate-900 mb-3">
-                    Provisional Scorecard Breakdown
-                  </h3>
-                  <div className="space-y-3">
-                    {[
-                      {
-                        label: 'Form (Torso posture & supporting knee)',
-                        value: report.scorecard.formScore,
-                      },
-                      {
-                        label: 'Technique (Kicking knee flexion & swing range)',
-                        value: report.scorecard.techniqueScore,
-                      },
-                      {
-                        label: `Power (Ball sub-index ${report.scorecard.ballPowerSubindex ?? '—'} · Foot sub-index ${report.scorecard.footPowerSubindex ?? '—'})`,
-                        value: report.scorecard.powerScore,
-                      },
-                    ].map((row) => (
-                      <div key={row.label}>
-                        <div className="flex justify-between text-xs mb-1">
-                          <span className="text-slate-600">{row.label}</span>
-                          <span className="font-mono tabular-nums font-semibold text-slate-900">
-                            {row.value !== null ? `${row.value} / 100` : 'Insufficient data'}
-                          </span>
-                        </div>
-                        <div className="h-1.5 bg-slate-100 rounded overflow-hidden">
-                          <div
-                            className="h-full bg-emerald-600"
-                            style={{ width: `${row.value ?? 0}%` }}
-                          />
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-
-                  {report.scorecard.notes.length > 0 && (
-                    <ul className="mt-4 space-y-1 text-xs text-slate-600 list-disc pl-4">
-                      {report.scorecard.notes.map((n, i) => (
-                        <li key={i}>{n}</li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-
-                <p className="mt-4 pt-3 border-t border-slate-100 text-[11px] text-slate-500 leading-relaxed">
-                  {report.scorecard.disclaimer}
-                </p>
-              </div>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="py-2 text-slate-500">Tracked ball frames</td>
+                    <td className="py-2 text-right font-mono tabular-nums text-slate-900">
+                      {report.ballSummary.detectedFrames} /{' '}
+                      {report.ballSummary.totalProcessedFrames} frames
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="py-2 text-slate-500">Two-post scale</td>
+                    <td className="py-2 text-right font-mono tabular-nums text-slate-900">
+                      {derivedCalibration
+                        ? `${derivedCalibration.knownLengthM.toFixed(2)} m / ${derivedCalibration.referenceLengthPx.toFixed(0)} px (${derivedCalibration.pixelToMetreRatio.toFixed(5)} m/px)`
+                        : '—'}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="py-2 text-slate-500">Kicking leg (2D pose)</td>
+                    <td className="py-2 text-right font-mono text-slate-900 capitalize">
+                      {report.poseSummary.kickingLeg ?? '—'}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="py-2 text-slate-500">Browser analysis runtime</td>
+                    <td className="py-2 text-right font-mono tabular-nums text-slate-900">
+                      {report.processingTimeSec.toFixed(2)} s ({report.frames.length}{' '}
+                      frames)
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+              <p className="mt-3 pt-3 border-t border-slate-100 text-[11px] text-slate-500 leading-relaxed">
+                {PERSPECTIVE_LIMITATION_NOTE}
+              </p>
             </section>
           </>
         ) : (
           <section className="bg-white border border-slate-200 rounded-lg p-5">
-            <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex flex-wrap items-baseline justify-between gap-4">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900">
-                  Live Stationary Booth Workflow
+                  Two-Post Booth Flow
                 </h3>
-                <p className="text-xs text-slate-500 mt-1">
-                  Activate camera · Start Session (Reference Object, Known Length, Post 1 &amp; Post 2 lengths) · For each person: select Person &amp; Ball centre · Record &amp; Analyse · Next Person (retains session calibration).
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  1. Activate camera · 2. Click left post, then right post (at the same height) and set goal width (m) · 3. Click on the ball · 4. Record &amp; Analyse to display Verdict (GOAL / WIDE / MISS), Result / Power / Placement breakdown, Speed Word, and Coaching Tip.
                 </p>
               </div>
-              <span className="text-xs font-mono text-slate-500">
-                2-goalpost perspective homography goal detection enabled
+              <span className="text-xs font-mono text-slate-500 whitespace-nowrap">
+                Left corner · Centre · Right corner
               </span>
             </div>
           </section>
