@@ -18,6 +18,7 @@ import appPy from '../../python_prototype/app.py?raw';
 import benchmarkOpenvinoPy from '../../python_prototype/benchmark_openvino.py?raw';
 import testBallTrackerPy from '../../python_prototype/test_ball_tracker.py?raw';
 import testGoalDetectionPy from '../../python_prototype/test_goal_detection.py?raw';
+import testMissPenaltyPy from '../../python_prototype/test_miss_penalty.py?raw';
 import testPipelinePy from '../../python_prototype/test_pipeline.py?raw';
 import testSessionStatePy from '../../python_prototype/test_session_state.py?raw';
 import readmeSetupMd from '../../python_prototype/README_WINDOWS_SETUP.md?raw';
@@ -33,7 +34,7 @@ export const PYTHON_PROJECT_FILES: PythonFileItem[] = [
   {
     filename: 'app.py',
     stage: 'Stage 7 · UI',
-    summary: 'Live-only Gradio booth UI with Session Setup (Reference Object, Known Length, Post 1 & Post 2 lengths locked via Start Session), Per-Person calibration (Person + Ball centre), Next Person reset, Impact Foot Angle, and 3 key snapshots.',
+    summary: 'Live-only Gradio booth UI with Session Setup (Reference Object, Known Length, Post 1 & Post 2 lengths locked via Start Session), Per-Person calibration, Kick-again / Miss-penalty scorecard headers, Impact Foot Angle, and 3 key snapshots.',
     language: 'python',
     content: appPy,
   },
@@ -75,7 +76,7 @@ export const PYTHON_PROJECT_FILES: PythonFileItem[] = [
   {
     filename: 'video_processor.py',
     stage: 'Stage 4 & 7',
-    summary: 'Kick-window CPU pipeline: Pass 1 ball tracker -> Pass 2 YOLOv8n-Pose locked to selected PersonSeed (imgsz=480, launch window only) -> perspective goal crossing evaluation -> up to 3 annotated JPEG snapshots.',
+    summary: 'Kick-window CPU pipeline: Pass 1 ball tracker -> Pass 2 YOLOv8n-Pose locked to selected PersonSeed -> perspective goal crossing -> Overall-only miss penalty & kick-again flagging -> up to 3 annotated JPEG snapshots.',
     language: 'python',
     content: videoProcessorPy,
   },
@@ -103,16 +104,23 @@ export const PYTHON_PROJECT_FILES: PythonFileItem[] = [
   {
     filename: 'scoring.py',
     stage: 'Stage 6 · Score',
-    summary: 'Provisional Prototype Performance Index with metric-only Power scoring, optional Impact Foot Angle hook, and low-confidence flagging.',
+    summary: 'Provisional Prototype Performance Index with metric-only Power scoring, is_result_unconfirmed() kick-again flagging (UNCERTAIN, LOW NO_GOAL, 0 in-flight frames), and half-up Overall-only miss penalties.',
     language: 'python',
     content: scoringPy,
   },
   {
     filename: 'config.py',
     stage: 'Shared Config',
-    summary: 'Centralised live camera settings, kick-window bounds, imgsz=480 default, snapshot flag, and provisional targets.',
+    summary: 'Centralised live camera settings, kick-window bounds, imgsz=480 default, provisional targets, and tunable HIGH/MEDIUM/LOW miss-penalty factors and caps.',
     language: 'python',
     content: configPy,
+  },
+  {
+    filename: 'test_miss_penalty.py',
+    stage: 'Verification',
+    summary: 'Unit tests for kick-again handling (UNCERTAIN, LOW NO_GOAL, 0 in-flight frames), HIGH/MEDIUM miss penalties, half-up rounding, and untouched Form/Technique/Power.',
+    language: 'python',
+    content: testMissPenaltyPy,
   },
   {
     filename: 'test_session_state.py',

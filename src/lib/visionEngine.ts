@@ -17,6 +17,7 @@ import { BrowserClickedBallTracker } from './ballTracker';
 import { evaluateTwoPostKick, getGoalLinePointsPx } from './boothAnalysis';
 import { detectGoalCrossing } from './goalDetector';
 import {
+  applyMissPenalty,
   calculateSideKneeAngle,
   calculateTorsoInclinationDeg,
   computeBallKinematics,
@@ -321,7 +322,7 @@ export async function runBrowserPenaltyAnalysis(
         })()
       : null);
 
-  const scorecard = computePerformanceScorecard(
+  const rawScorecard = computePerformanceScorecard(
     poseSummary,
     ballSummary,
     effectiveCalibration
@@ -335,6 +336,7 @@ export async function runBrowserPenaltyAnalysis(
     ballSeedRadiusPx: ballSeed.radiusPx,
     ballSeedFrameSize: [ballSeed.frameWidth, ballSeed.frameHeight],
   });
+  const scorecard = applyMissPenalty(rawScorecard, goalDetection);
 
   const peakKmh =
     pxPerSecToKmPerH(ballSummary.peakSpeedPxS, effectiveCalibration) ?? 0;

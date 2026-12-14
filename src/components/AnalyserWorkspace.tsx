@@ -810,7 +810,7 @@ export const AnalyserWorkspace: React.FC = () => {
         onProgress: (p) => setAnalysisProgress(p),
       });
 
-      if (result.boothResult) {
+      if (result.boothResult && !result.scorecard.kickAgain) {
         const updatedScores = appendTodayBoothScore(
           result.boothResult.breakdown.score
         );
@@ -824,6 +824,12 @@ export const AnalyserWorkspace: React.FC = () => {
                   updatedScores
                 ).text
               : null,
+        };
+      } else if (result.boothResult && result.scorecard.kickAgain) {
+        result.boothResult = {
+          ...result.boothResult,
+          rankTitle: 'KICK AGAIN',
+          rankTodayText: null,
         };
       }
 
@@ -1666,75 +1672,89 @@ export const AnalyserWorkspace: React.FC = () => {
             {/* Visitor-Facing Result Panel (GOAL / WIDE / MISS only) */}
             <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
               <div className="px-6 py-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-6">
-                <div className="space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    {boothResult.verdict === 'GOAL' ? (
-                      <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-                    ) : (
-                      <XCircle
-                        className={`w-5 h-5 shrink-0 ${
-                          boothResult.verdict === 'WIDE'
-                            ? 'text-amber-600'
-                            : 'text-rose-600'
-                        }`}
-                      />
-                    )}
-                    <h3
-                      className={`text-2xl font-bold tracking-tight ${
-                        boothResult.verdict === 'GOAL'
-                          ? 'text-emerald-700'
-                          : boothResult.verdict === 'WIDE'
-                            ? 'text-amber-700'
-                            : 'text-rose-700'
-                      }`}
-                    >
-                      {boothResult.verdict === 'GOAL'
-                        ? 'GOAL!'
-                        : boothResult.verdict}
+                {report.scorecard.kickAgain ? (
+                  <div className="space-y-1.5">
+                    <h3 className="text-xl font-bold tracking-tight text-amber-700">
+                      Kick again: we couldn&apos;t confirm whether that was a goal.
                     </h3>
-                    <span className="text-slate-300" aria-hidden="true">
-                      ·
-                    </span>
-                    <span className="text-sm font-semibold tracking-wide text-slate-900">
-                      {boothResult.rankTitle}
-                    </span>
-                    {showRankToday &&
-                      boothResult.verdict === 'GOAL' &&
-                      boothResult.rankTodayText && (
-                        <>
-                          <span className="text-slate-300" aria-hidden="true">
-                            ·
-                          </span>
-                          <span className="text-xs font-mono font-semibold tabular-nums text-emerald-700">
-                            {boothResult.rankTodayText}
-                          </span>
-                        </>
-                      )}
+                    <p className="text-xs text-slate-600">
+                      {report.scorecard.kickAgainReason ??
+                        'Result could not be confirmed (ball path unclear). Please kick again.'}
+                    </p>
                   </div>
+                ) : (
+                  <>
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        {boothResult.verdict === 'GOAL' ? (
+                          <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                        ) : (
+                          <XCircle
+                            className={`w-5 h-5 shrink-0 ${
+                              boothResult.verdict === 'WIDE'
+                                ? 'text-amber-600'
+                                : 'text-rose-600'
+                            }`}
+                          />
+                        )}
+                        <h3
+                          className={`text-2xl font-bold tracking-tight ${
+                            boothResult.verdict === 'GOAL'
+                              ? 'text-emerald-700'
+                              : boothResult.verdict === 'WIDE'
+                                ? 'text-amber-700'
+                                : 'text-rose-700'
+                          }`}
+                        >
+                          {boothResult.verdict === 'GOAL'
+                            ? 'GOAL!'
+                            : boothResult.verdict}
+                        </h3>
+                        <span className="text-slate-300" aria-hidden="true">
+                          ·
+                        </span>
+                        <span className="text-sm font-semibold tracking-wide text-slate-900">
+                          {boothResult.rankTitle}
+                        </span>
+                        {showRankToday &&
+                          boothResult.verdict === 'GOAL' &&
+                          boothResult.rankTodayText && (
+                            <>
+                              <span className="text-slate-300" aria-hidden="true">
+                                ·
+                              </span>
+                              <span className="text-xs font-mono font-semibold tabular-nums text-emerald-700">
+                                {boothResult.rankTodayText}
+                              </span>
+                            </>
+                          )}
+                      </div>
 
-                  {/* Speed + Speed Word | Placement detail line */}
-                  <p className="text-sm font-mono tabular-nums text-slate-800">
-                    {boothResult.speedKmh.toFixed(0)} km/h - {boothResult.speedWord} |{' '}
-                    {boothResult.detailLabel}
-                  </p>
-                </div>
+                      {/* Speed + Speed Word | Placement detail line */}
+                      <p className="text-sm font-mono tabular-nums text-slate-800">
+                        {boothResult.speedKmh.toFixed(0)} km/h - {boothResult.speedWord} |{' '}
+                        {boothResult.detailLabel}
+                      </p>
+                    </div>
 
-                {/* Main Score + Sub-scores directly underneath */}
-                <div className="text-right">
-                  <div className="flex items-baseline justify-end gap-1.5">
-                    <span className="text-4xl font-mono font-bold tabular-nums text-slate-900">
-                      {boothResult.breakdown.score}
-                    </span>
-                    <span className="text-xs font-mono text-slate-400">/ 100</span>
-                  </div>
-                  <div className="mt-1 flex items-center justify-end gap-2 text-xs font-mono tabular-nums text-slate-600">
-                    <span>Result {boothResult.breakdown.outcome}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>Power {boothResult.breakdown.power}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>Placement {boothResult.breakdown.accuracy}</span>
-                  </div>
-                </div>
+                    {/* Main Score + Sub-scores directly underneath */}
+                    <div className="text-right">
+                      <div className="flex items-baseline justify-end gap-1.5">
+                        <span className="text-4xl font-mono font-bold tabular-nums text-slate-900">
+                          {boothResult.breakdown.score}
+                        </span>
+                        <span className="text-xs font-mono text-slate-400">/ 100</span>
+                      </div>
+                      <div className="mt-1 flex items-center justify-end gap-2 text-xs font-mono tabular-nums text-slate-600">
+                        <span>Result {boothResult.breakdown.outcome}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>Power {boothResult.breakdown.power}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>Placement {boothResult.breakdown.accuracy}</span>
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
 
               {/* Score Sub-bars (Result, Power, Placement) */}

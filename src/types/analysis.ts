@@ -177,6 +177,10 @@ export interface PerformanceScorecard {
   techniqueScore: number | null;
   powerScore: number | null;
   overallScore: number | null;
+  rawOverallScore?: number | null;
+  missPenaltyApplied?: boolean;
+  kickAgain?: boolean;
+  kickAgainReason?: string | null;
   ballPowerSubindex: number | null;
   footPowerSubindex: number | null;
   powerUsedCalibratedKmh: boolean;
