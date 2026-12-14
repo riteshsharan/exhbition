@@ -30,7 +30,7 @@ export interface StageMilestone {
 }
 
 export const V2_SCOPE_SUMMARY =
-  'Beta v2 narrows the entire system strictly to football (soccer) penalties on a single STATIONARY live camera with zero file uploads. Clicking the ball once locks a pure OpenCV HSV colour + MOG2 motion tracker (ball_tracker.py) onto that specific ball, removing YOLOv8n ball inference and freeing CPU/RAM on your Intel Core i3-1215U (8 GB RAM). Goal/target detection is intentionally deferred to a later phase.';
+  'Beta v2 narrows the system strictly to football (soccer) penalties on a single STATIONARY live camera with zero file uploads. Session-level calibration (Reference Object, Known Length, Post 1 & Post 2 lengths + 2-goalpost homography) is locked once via Start Session, while individual-level calibration (Person kicker seed + Ball centre) is recalibrated for each visitor via Next Person. A pure OpenCV HSV + MOG2 ball tracker (ball_tracker.py) runs on every frame, and YOLOv8n-Pose runs only inside the detected kick window on CPU (Intel Core i3-1215U, 8 GB RAM).';
 
 export const CV_RECOMMENDATIONS: CvRecommendation[] = [
   {
@@ -123,13 +123,23 @@ export const AUDIT_FINDINGS: AuditFinding[] = [
   },
   {
     id: 'V2-05',
-    title: 'Whole-Clip vs. Contact-Window Pose Scoring',
-    area: 'pose_analyser.py · scoring.py',
-    severity: 'Next Step',
+    title: 'Session-Level vs Individual-Level Calibration Split',
+    area: 'session_state.py · app.py · pose_analyser.py',
+    severity: 'Implemented',
     finding:
-      'Scoring currently aggregates pose angles across the full recorded clip, including pre-run-up standing frames before the kick.',
+      'Operators needed booth-fixed geometry (Reference Object, Known Length, Post 1 & Post 2 lengths) to stay locked across visitors while quickly selecting each new kicker and ball spot.',
     remediation:
-      'Recommended next focused task: restrict Form & Technique scoring to a ~0.5 s window around the ball-departure/contact frame detected by ClickedBallTracker.',
+      'Start Session validates and locks all session-level parameters; Next Person resets only PersonSeed (used by YOLOv8n-Pose to lock onto the kicker) and BallSeed without touching session scale or goalpost lengths.',
+  },
+  {
+    id: 'V2-06',
+    title: '2-Goalpost Perspective Homography & Goal Crossing',
+    area: 'goal_detector.py · test_goal_detection.py',
+    severity: 'Implemented',
+    finding:
+      'A single tilted side camera introduces perspective skew between near and far goalposts, causing naive 2D box overlap to misclassify shots over the bar or wide in front.',
+    remediation:
+      'A 3x3 planar homography maps Post 1 & Post 2 to canonical (u, v) coordinates, combining directed ground-line crossing, interior depth, net deceleration, and apparent ball-size cues (returning GOAL, NO_GOAL, or UNCERTAIN).',
   },
 ];
 
@@ -190,9 +200,15 @@ export const STAGE_ROADMAP: StageMilestone[] = [
   },
   {
     stage: 'Stage 5',
-    title: 'Optional Known-Length Calibration',
-    moduleFile: 'calibration.py',
-    verificationGate: 'Uncalibrated mode shows px/s only; calibrated mode computes exact m/s and km/h.',
+    title: 'Session Scale & 2-Goalpost Calibration',
+    moduleFile: 'session_state.py',
+    verificationGate: 'Start Session locks Reference Object, Known Length, Post 1 & Post 2 lengths; Next Person resets only Person & Ball.',
+  },
+  {
+    stage: 'Stage 5B',
+    title: 'Perspective Goal Crossing Detection',
+    moduleFile: 'goal_detector.py',
+    verificationGate: 'test_goal_detection.py validates homography, ground/airborne goals, crossbar/wide rejections, and UNCERTAIN verdicts.',
   },
   {
     stage: 'Stage 6',
@@ -204,7 +220,7 @@ export const STAGE_ROADMAP: StageMilestone[] = [
     stage: 'Stage 7',
     title: 'Live-Only Gradio Booth Interface',
     moduleFile: 'app.py',
-    verificationGate: 'Pick ball -> Start/Stop Record -> Analyse -> Reset for next visitor (ball & calibration retained).',
+    verificationGate: 'Start Session -> Select Person & Ball -> Start/Stop Record -> Analyse -> Next Person (retains session calibration).',
   },
   {
     stage: 'Stage 8',

@@ -1,4 +1,4 @@
-﻿import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Camera,
@@ -6,11 +6,13 @@ import {
   ChevronLeft,
   ChevronRight,
   Info,
+  Lock,
   Pause,
   Play,
   RotateCcw,
   Snowflake,
   Square,
+  Unlock,
   Video,
   XCircle,
 } from 'lucide-react';
@@ -660,8 +662,12 @@ export const AnalyserWorkspace: React.FC = () => {
       setFrameFrozen(false);
       setVideoUrl(null);
       setReport(null);
+      setSessionError(null);
+      setPersonStatus(
+        'Camera live. Start a session, then click the person (kicker) on the gridded frame.'
+      );
       setBallStatus(
-        'Camera live. Click directly on the football inside the gridded camera frame.'
+        'Camera live. Click directly on the ball centre inside the gridded camera frame.'
       );
 
       requestAnimationFrame(() => {
@@ -1232,8 +1238,27 @@ export const AnalyserWorkspace: React.FC = () => {
   const peakBallMs = pxPerSecToMPerSec(peakBallPxS, calibration);
   const peakBallKmh = pxPerSecToKmPerH(peakBallPxS, calibration);
 
+  const knownLenNum = Number.parseFloat(knownLengthInput);
+  const post1LenNum = Number.parseFloat(post1LengthInput);
+  const post2LenNum = Number.parseFloat(post2LengthInput);
+  const hasRefReady =
+    referenceLabelInput.trim().length > 0 &&
+    calPoints.length === 2 &&
+    Number.isFinite(knownLenNum) &&
+    knownLenNum > 0;
+  const hasPostLengthsReady =
+    Number.isFinite(post1LenNum) &&
+    post1LenNum > 0 &&
+    Number.isFinite(post2LenNum) &&
+    post2LenNum > 0;
+  const postsPointsConsistent =
+    (goalPostsNorm.post1.length === 0 && goalPostsNorm.post2.length === 0) ||
+    (goalPostsNorm.post1.length === 2 && goalPostsNorm.post2.length === 2);
+  const readyToRecord =
+    cameraActive && sessionActive && Boolean(personSeed) && Boolean(ballSeed);
+
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-[356px_minmax(0,1fr)] gap-6 items-start">
+    <div className="grid grid-cols-1 lg:grid-cols-[364px_minmax(0,1fr)] gap-6 items-start">
       {/* Hidden offscreen elements for clean pixel extraction */}
       <video ref={liveVideoRef} muted playsInline className="hidden" />
       <canvas ref={rawFrameCanvasRef} className="hidden" />
@@ -1246,10 +1271,12 @@ export const AnalyserWorkspace: React.FC = () => {
             <h2 className="text-sm font-semibold text-slate-900">
               1. Stationary Live Camera
             </h2>
-            <span className="text-xs text-slate-500">Live recording only</span>
+            <span className="text-xs text-slate-500 whitespace-nowrap">
+              Live recording only
+            </span>
           </div>
           <p className="text-xs text-slate-600 leading-relaxed mb-3">
-            Mount the camera on a fixed tripod (USB webcam or smartphone via DroidCam / Iriun). Click directly on the football inside the gridded camera frame, then start recording ~1 s before the kick so the background model settles.
+            Mount the camera on a fixed tripod (USB webcam or smartphone via DroidCam / Iriun). Lock session parameters once, then select the person and ball centre before recording each kick (~1 s pre-kick).
           </p>
 
           {!cameraActive ? (
@@ -1287,19 +1314,38 @@ export const AnalyserWorkspace: React.FC = () => {
               </div>
 
               {!isRecording ? (
-                <button
-                  type="button"
-                  onClick={handleStartRecording}
-                  className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-white bg-emerald-600 rounded-md hover:bg-emerald-700 transition-colors"
-                >
-                  <Video className="w-3.5 h-3.5" />
-                  Start Recording Kick
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={handleStartRecording}
+                    className={`w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-white rounded-md transition-colors whitespace-nowrap ${
+                      readyToRecord
+                        ? 'bg-emerald-600 hover:bg-emerald-700'
+                        : 'bg-slate-700 hover:bg-slate-800'
+                    }`}
+                  >
+                    <Video className="w-3.5 h-3.5" />
+                    Start Recording Kick
+                  </button>
+                  <div className="flex items-center justify-between text-[11px] font-mono tabular-nums pt-0.5 text-slate-500">
+                    <span className={sessionActive ? 'text-emerald-700 font-medium' : 'text-slate-500'}>
+                      {sessionActive ? '✓ Session' : '○ Session'}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className={personSeed ? 'text-amber-700 font-medium' : 'text-slate-500'}>
+                      {personSeed ? `✓ Person ${personCellLabel ?? ''}` : '○ Person'}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className={ballSeed ? 'text-emerald-700 font-medium' : 'text-slate-500'}>
+                      {ballSeed ? `✓ Ball ${ballCellLabel ?? ''}` : '○ Ball'}
+                    </span>
+                  </div>
+                </>
               ) : (
                 <button
                   type="button"
                   onClick={handleStopRecording}
-                  className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-white bg-rose-600 rounded-md hover:bg-rose-700 transition-colors font-mono tabular-nums"
+                  className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-white bg-rose-600 rounded-md hover:bg-rose-700 transition-colors font-mono tabular-nums whitespace-nowrap"
                 >
                   <Square className="w-3.5 h-3.5" />
                   Stop Recording ({recordElapsedSec.toFixed(1)}s)
@@ -1315,269 +1361,108 @@ export const AnalyserWorkspace: React.FC = () => {
           )}
         </section>
 
-        {/* Step 2: Session-Level & Individual-Level Calibration */}
+        {/* Step 2: Session-Level Calibration (Fixed Throughout Session) */}
         <section className="p-5">
           <div className="flex items-center justify-between gap-2 mb-2.5">
             <h2 className="text-sm font-semibold text-slate-900">
-              2. Session &amp; Individual Calibration
+              2. Session Calibration
             </h2>
-            <span className="text-xs text-slate-500 font-mono tabular-nums">
-              {sessionActive ? 'Session Active' : 'Session Setup'}
+            <span
+              className={`text-xs font-mono tabular-nums whitespace-nowrap ${
+                sessionActive ? 'text-emerald-700 font-semibold' : 'text-slate-500'
+              }`}
+            >
+              {sessionActive ? '● Locked' : '○ Setup'}
             </span>
           </div>
 
-          <div className="mb-3 p-3 rounded-md border border-slate-200 bg-slate-50 space-y-2">
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="font-semibold text-slate-800">
-                {sessionActive
-                  ? 'Session Fixed Parameters (Locked)'
-                  : '1. Configure Session Parameters'}
-              </span>
-              {sessionActive ? (
-                <button
-                  type="button"
-                  onClick={handleEndSession}
-                  className="px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-100 transition-colors"
-                >
-                  End Session
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handleStartSession}
-                  className="px-2.5 py-1 text-[11px] font-semibold text-white bg-slate-900 rounded hover:bg-slate-800 transition-colors"
-                >
-                  Start Session
-                </button>
-              )}
-            </div>
-
-            {sessionActive ? (
-              <div className="text-[11px] text-slate-600 font-mono tabular-nums space-y-0.5">
-                <div>
-                  Ref: {referenceLabelInput} ({knownLengthInput} m)
-                </div>
-                <div>
-                  Post 1: {post1LengthInput} m · Post 2: {post2LengthInput} m
-                </div>
-                <div className="font-sans text-emerald-700 pt-0.5">
-                  Individual: {personSeed ? `Person ${personCellLabel}` : 'Person —'} ·{' '}
-                  {ballSeed ? `Ball ${ballCellLabel}` : 'Ball —'}
-                </div>
-              </div>
-            ) : (
-              <p className="text-[11px] text-slate-600 leading-relaxed">
-                Select Reference Object &amp; Known Length, plus Post 1 &amp; Post 2 lengths, then click Start Session. These stay fixed across all individuals.
-              </p>
-            )}
-
-            {sessionError && (
-              <p className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded p-2 leading-relaxed">
-                {sessionError}
-              </p>
-            )}
-          </div>
-
-          <div className="grid grid-cols-5 gap-1 p-1 bg-slate-100 rounded-md mb-3">
-            <button
-              type="button"
-              onClick={() => setClickMode('person')}
-              className={`inline-flex items-center justify-center gap-1 px-1 py-1.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
-                clickMode === 'person'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Person
-            </button>
-            <button
-              type="button"
-              onClick={() => setClickMode('ball')}
-              className={`inline-flex items-center justify-center gap-1 px-1 py-1.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
-                clickMode === 'ball'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Ball
-            </button>
-            <button
-              type="button"
-              disabled={sessionActive}
-              onClick={() => setClickMode('post1')}
-              className={`inline-flex items-center justify-center gap-1 px-1 py-1.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
-                clickMode === 'post1'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Post 1
-            </button>
-            <button
-              type="button"
-              disabled={sessionActive}
-              onClick={() => setClickMode('post2')}
-              className={`inline-flex items-center justify-center gap-1 px-1 py-1.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
-                clickMode === 'post2'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Post 2
-            </button>
-            <button
-              type="button"
-              disabled={sessionActive}
-              onClick={() => setClickMode('calibrate')}
-              className={`inline-flex items-center justify-center gap-1 px-1 py-1.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
-                clickMode === 'calibrate'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Ref
-            </button>
-          </div>
-
-          {clickMode === 'person' && (
-            <div className="space-y-2.5">
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Individual calibration: click the person (kicker) on the gridded camera frame. Must be recalibrated for every new person.
-              </p>
-              <p className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded p-2.5 leading-relaxed">
-                {personStatus}
-              </p>
-              {personSeed && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPersonSeed(null);
-                    setPersonCellLabel(null);
-                    setPersonStatus('Person cleared. Click the person (kicker) on the gridded camera frame.');
-                  }}
-                  className="text-xs text-slate-600 hover:text-slate-900 underline"
-                >
-                  Clear person selection
-                </button>
-              )}
-            </div>
-          )}
-
-          {clickMode === 'ball' && (
-            <div className="space-y-2.5">
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Individual calibration: click the ball centre on the gridded camera frame. Must be recalibrated for every new person.
-              </p>
-              <p className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded p-2.5 leading-relaxed">
-                {ballStatus}
-              </p>
-              {ballSeed && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setBallSeed(null);
-                    setBallCellLabel(null);
-                    setBallStatus('Ball centre cleared. Click the ball centre on the gridded camera frame.');
-                  }}
-                  className="text-xs text-slate-600 hover:text-slate-900 underline"
-                >
-                  Clear ball selection
-                </button>
-              )}
-            </div>
-          )}
-
-          {(clickMode === 'post1' || clickMode === 'post2') && (
+          {sessionActive ? (
             <div className="space-y-3">
               <p className="text-xs text-slate-600 leading-relaxed">
-                {clickMode === 'post1'
-                  ? `Session parameter: click bottom & top of Goalpost 1 (${goalPostsNorm.post1.length}/2 clicked) and enter Post 1 length.`
-                  : `Session parameter: click bottom & top of Goalpost 2 (${goalPostsNorm.post2.length}/2 clicked) and enter Post 2 length.`}
+                Fixed across all visitors in this session. Click <span className="font-medium text-slate-800">Next Person</span> after each kick to recalibrate only Person &amp; Ball.
               </p>
-
-              <div className="grid grid-cols-3 gap-1.5">
-                <button
-                  type="button"
-                  disabled={sessionActive || goalPostsNorm.post1.length === 0}
-                  onClick={() => handleClearPost('post1')}
-                  className="px-2 py-1.5 text-[11px] font-medium text-slate-700 bg-slate-100 rounded hover:bg-slate-200 disabled:opacity-40 whitespace-nowrap"
-                >
-                  Clear Post 1
-                </button>
-                <button
-                  type="button"
-                  disabled={sessionActive || goalPostsNorm.post2.length === 0}
-                  onClick={() => handleClearPost('post2')}
-                  className="px-2 py-1.5 text-[11px] font-medium text-slate-700 bg-slate-100 rounded hover:bg-slate-200 disabled:opacity-40 whitespace-nowrap"
-                >
-                  Clear Post 2
-                </button>
-                <button
-                  type="button"
-                  disabled={
-                    sessionActive ||
-                    (goalPostsNorm.post1.length === 0 &&
-                      goalPostsNorm.post2.length === 0)
-                  }
-                  onClick={handleClearGoal}
-                  className="px-2 py-1.5 text-[11px] font-medium text-slate-600 bg-slate-100 rounded hover:bg-slate-200 disabled:opacity-40 whitespace-nowrap"
-                >
-                  Clear Both
-                </button>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                    Post 1 Length (m)
-                  </label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0.01"
-                    disabled={sessionActive}
-                    value={post1LengthInput}
-                    onChange={(e) => setPost1LengthInput(e.target.value)}
-                    placeholder="e.g. 2.44"
-                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-md focus:outline-none focus:border-sky-600 disabled:bg-slate-100 disabled:text-slate-500"
-                  />
+              <dl className="divide-y divide-slate-100 border-y border-slate-100 text-xs">
+                <div className="py-1.5 flex items-baseline justify-between gap-3">
+                  <dt className="text-slate-500">Reference</dt>
+                  <dd className="font-mono tabular-nums text-slate-900 text-right truncate">
+                    {referenceLabelInput} ({knownLengthInput} m)
+                  </dd>
                 </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                    Post 2 Length (m)
-                  </label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0.01"
-                    disabled={sessionActive}
-                    value={post2LengthInput}
-                    onChange={(e) => setPost2LengthInput(e.target.value)}
-                    placeholder="e.g. 2.44"
-                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-md focus:outline-none focus:border-sky-600 disabled:bg-slate-100 disabled:text-slate-500"
-                  />
+                {calibration && (
+                  <div className="py-1.5 flex items-baseline justify-between gap-3">
+                    <dt className="text-slate-500">Scale ratio</dt>
+                    <dd className="font-mono tabular-nums text-slate-900 text-right">
+                      {calibration.pixelToMetreRatio.toFixed(5)} m/px
+                    </dd>
+                  </div>
+                )}
+                <div className="py-1.5 flex items-baseline justify-between gap-3">
+                  <dt className="text-slate-500">Post 1 / Post 2</dt>
+                  <dd className="font-mono tabular-nums text-slate-900 text-right">
+                    {post1LengthInput} m · {post2LengthInput} m
+                  </dd>
                 </div>
-              </div>
+                <div className="py-1.5 flex items-baseline justify-between gap-3">
+                  <dt className="text-slate-500">Goal mouth</dt>
+                  <dd className="font-mono tabular-nums text-right text-slate-700">
+                    {goalCalibration ? '2 posts calibrated' : 'Lengths only'}
+                  </dd>
+                </div>
+              </dl>
 
-              <p
-                className={`text-xs rounded p-2.5 leading-relaxed font-mono tabular-nums border ${
-                  goalStatus.isError
-                    ? 'text-rose-700 bg-rose-50 border-rose-200'
-                    : goalCalibration
-                      ? 'text-sky-900 bg-sky-50 border-sky-200'
-                      : 'text-slate-700 bg-slate-50 border-slate-200 font-sans'
-                }`}
+              <button
+                type="button"
+                onClick={handleEndSession}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap"
               >
-                {goalStatus.message}
-              </p>
+                <Unlock className="w-3.5 h-3.5" />
+                End Session &amp; Unlock
+              </button>
             </div>
-          )}
-
-          {clickMode === 'calibrate' && (
+          ) : (
             <div className="space-y-3">
               <p className="text-xs text-slate-600 leading-relaxed">
-                Session parameter: click two endpoints of the Reference Object on the gridded camera frame ({calPoints.length}/2 clicked) and enter its lengths below.
+                Set once for the whole session: click the Reference Object (2 pts), optionally mark Goalpost 1 &amp; 2, enter physical lengths, then start.
               </p>
+
+              {/* Session Click Mode Selector */}
+              <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-md">
+                <button
+                  type="button"
+                  onClick={() => setClickMode('calibrate')}
+                  className={`px-2 py-1.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+                    clickMode === 'calibrate'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Ref ({calPoints.length}/2)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setClickMode('post1')}
+                  className={`px-2 py-1.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+                    clickMode === 'post1'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Post 1 ({goalPostsNorm.post1.length}/2)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setClickMode('post2')}
+                  className={`px-2 py-1.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+                    clickMode === 'post2'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Post 2 ({goalPostsNorm.post2.length}/2)
+                </button>
+              </div>
+
+              {/* Single Unified Session Length & Label Inputs */}
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
                   <label className="block text-[11px] font-medium text-slate-600 mb-1">
@@ -1585,11 +1470,10 @@ export const AnalyserWorkspace: React.FC = () => {
                   </label>
                   <input
                     type="text"
-                    disabled={sessionActive}
                     value={referenceLabelInput}
                     onChange={(e) => setReferenceLabelInput(e.target.value)}
                     placeholder="e.g. 1m tape"
-                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-emerald-600 disabled:bg-slate-100 disabled:text-slate-500"
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-emerald-600"
                   />
                 </div>
                 <div>
@@ -1600,14 +1484,14 @@ export const AnalyserWorkspace: React.FC = () => {
                     type="number"
                     step="0.01"
                     min="0.01"
-                    disabled={sessionActive}
                     value={knownLengthInput}
                     onChange={(e) => setKnownLengthInput(e.target.value)}
                     placeholder="e.g. 1.00"
-                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-md focus:outline-none focus:border-emerald-600 disabled:bg-slate-100 disabled:text-slate-500"
+                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-md focus:outline-none focus:border-emerald-600"
                   />
                 </div>
               </div>
+
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
                   <label className="block text-[11px] font-medium text-slate-600 mb-1">
@@ -1617,11 +1501,10 @@ export const AnalyserWorkspace: React.FC = () => {
                     type="number"
                     step="0.01"
                     min="0.01"
-                    disabled={sessionActive}
                     value={post1LengthInput}
                     onChange={(e) => setPost1LengthInput(e.target.value)}
                     placeholder="e.g. 2.44"
-                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-md focus:outline-none focus:border-sky-600 disabled:bg-slate-100 disabled:text-slate-500"
+                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-md focus:outline-none focus:border-sky-600"
                   />
                 </div>
                 <div>
@@ -1632,52 +1515,241 @@ export const AnalyserWorkspace: React.FC = () => {
                     type="number"
                     step="0.01"
                     min="0.01"
-                    disabled={sessionActive}
                     value={post2LengthInput}
                     onChange={(e) => setPost2LengthInput(e.target.value)}
                     placeholder="e.g. 2.44"
-                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-md focus:outline-none focus:border-sky-600 disabled:bg-slate-100 disabled:text-slate-500"
+                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-md focus:outline-none focus:border-sky-600"
                   />
                 </div>
               </div>
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  disabled={sessionActive || calPoints.length !== 2}
-                  onClick={handleApplyCalibration}
-                  className="flex-1 px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors disabled:opacity-40"
-                >
-                  Apply Reference
-                </button>
-                <button
-                  type="button"
-                  disabled={sessionActive}
-                  onClick={handleClearCalibration}
-                  className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 rounded-md hover:bg-slate-200 transition-colors disabled:opacity-40"
-                >
-                  Clear
-                </button>
-              </div>
-              {calError && <p className="text-xs text-rose-700">{calError}</p>}
-              {calibration && (
-                <div className="pt-2 border-t border-slate-100 space-y-1 text-xs">
-                  <div className="flex justify-between font-mono tabular-nums text-slate-800">
-                    <span className="text-slate-500 font-sans">Scale ratio</span>
-                    <span>{calibration.pixelToMetreRatio.toFixed(5)} m/px</span>
+
+              {/* Active Session Mode Controls */}
+              {clickMode === 'calibrate' && (
+                <div className="space-y-2">
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={calPoints.length !== 2}
+                      onClick={handleApplyCalibration}
+                      className="flex-1 px-3 py-1.5 text-xs font-medium text-slate-800 bg-slate-100 rounded-md hover:bg-slate-200 transition-colors disabled:opacity-40 whitespace-nowrap"
+                    >
+                      Preview Scale
+                    </button>
+                    <button
+                      type="button"
+                      disabled={calPoints.length === 0 && !calibration}
+                      onClick={handleClearCalibration}
+                      className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 rounded-md hover:bg-slate-200 transition-colors disabled:opacity-40 whitespace-nowrap"
+                    >
+                      Clear Ref
+                    </button>
                   </div>
-                  <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded p-2 leading-relaxed">
-                    {PERSPECTIVE_LIMITATION_NOTE}
+                  {calError && <p className="text-xs text-rose-700">{calError}</p>}
+                  {calibration && (
+                    <div className="text-[11px] text-slate-600 space-y-1">
+                      <div className="flex justify-between font-mono tabular-nums text-slate-800">
+                        <span className="text-slate-500 font-sans">Scale ratio</span>
+                        <span>{calibration.pixelToMetreRatio.toFixed(5)} m/px</span>
+                      </div>
+                      <p className="text-amber-800 bg-amber-50 border border-amber-200 rounded p-2 leading-relaxed">
+                        {PERSPECTIVE_LIMITATION_NOTE}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {(clickMode === 'post1' || clickMode === 'post2') && (
+                <div className="space-y-2">
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <button
+                      type="button"
+                      disabled={goalPostsNorm.post1.length === 0}
+                      onClick={() => handleClearPost('post1')}
+                      className="px-2 py-1.5 text-[11px] font-medium text-slate-700 bg-slate-100 rounded hover:bg-slate-200 disabled:opacity-40 whitespace-nowrap"
+                    >
+                      Clear Post 1
+                    </button>
+                    <button
+                      type="button"
+                      disabled={goalPostsNorm.post2.length === 0}
+                      onClick={() => handleClearPost('post2')}
+                      className="px-2 py-1.5 text-[11px] font-medium text-slate-700 bg-slate-100 rounded hover:bg-slate-200 disabled:opacity-40 whitespace-nowrap"
+                    >
+                      Clear Post 2
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        goalPostsNorm.post1.length === 0 &&
+                        goalPostsNorm.post2.length === 0
+                      }
+                      onClick={handleClearGoal}
+                      className="px-2 py-1.5 text-[11px] font-medium text-slate-600 bg-slate-100 rounded hover:bg-slate-200 disabled:opacity-40 whitespace-nowrap"
+                    >
+                      Clear Both
+                    </button>
+                  </div>
+                  <p
+                    className={`text-[11px] rounded p-2 leading-relaxed font-mono tabular-nums border ${
+                      goalStatus.isError
+                        ? 'text-rose-700 bg-rose-50 border-rose-200'
+                        : goalCalibration
+                          ? 'text-sky-900 bg-sky-50 border-sky-200'
+                          : 'text-slate-600 bg-slate-50 border-slate-200 font-sans'
+                    }`}
+                  >
+                    {goalStatus.message}
                   </p>
                 </div>
               )}
+
+              {/* Readiness Checklist + Start Session Button */}
+              <div className="pt-2 border-t border-slate-100 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] font-mono tabular-nums text-slate-500">
+                  <span className={hasRefReady ? 'text-emerald-700 font-medium' : ''}>
+                    {hasRefReady ? '✓ Ref & Length' : '○ Ref & Length'}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className={hasPostLengthsReady ? 'text-emerald-700 font-medium' : ''}>
+                    {hasPostLengthsReady ? '✓ Post 1 & 2 m' : '○ Post 1 & 2 m'}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    className={
+                      !postsPointsConsistent || goalStatus.isError
+                        ? 'text-rose-700 font-medium'
+                        : goalCalibration
+                          ? 'text-sky-700 font-medium'
+                          : ''
+                    }
+                  >
+                    {goalCalibration
+                      ? '✓ 2 Posts'
+                      : postsPointsConsistent
+                        ? '○ Posts opt.'
+                        : '▲ Finish posts'}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleStartSession}
+                  className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors whitespace-nowrap"
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  Start Session &amp; Lock Calibration
+                </button>
+              </div>
             </div>
+          )}
+
+          {sessionError && (
+            <p className="mt-3 text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded p-2.5 leading-relaxed">
+              {sessionError}
+            </p>
           )}
         </section>
 
-        {/* Step 3: Analyse Single Kick & Reset */}
+        {/* Step 3: Individual-Level Calibration (Recalibrated Per Person) */}
+        <section className="p-5">
+          <div className="flex items-center justify-between gap-2 mb-2.5">
+            <h2 className="text-sm font-semibold text-slate-900">
+              3. Individual Calibration
+            </h2>
+            <span className="text-xs text-slate-500 whitespace-nowrap">
+              Per person
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-md mb-3">
+            <button
+              type="button"
+              onClick={() => setClickMode('person')}
+              className={`px-2 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                clickMode === 'person'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Select Person
+            </button>
+            <button
+              type="button"
+              onClick={() => setClickMode('ball')}
+              className={`px-2 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                clickMode === 'ball'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Select Ball
+            </button>
+          </div>
+
+          {/* At-a-glance status for both Person and Ball */}
+          <dl className="divide-y divide-slate-100 border-y border-slate-100 text-xs mb-3">
+            <div className="py-2 flex items-center justify-between gap-2">
+              <dt className="text-slate-600">Person (kicker)</dt>
+              <dd className="flex items-center gap-2 font-mono tabular-nums">
+                <span className={personSeed ? 'text-amber-700 font-medium' : 'text-slate-400'}>
+                  {personSeed ? `✓ Cell ${personCellLabel}` : '○ Not set'}
+                </span>
+                {personSeed && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPersonSeed(null);
+                      setPersonCellLabel(null);
+                      setPersonStatus(
+                        'Person cleared. Click the person (kicker) on the gridded camera frame.'
+                      );
+                    }}
+                    className="font-sans text-[11px] text-slate-500 hover:text-slate-900 underline"
+                  >
+                    Clear
+                  </button>
+                )}
+              </dd>
+            </div>
+            <div className="py-2 flex items-center justify-between gap-2">
+              <dt className="text-slate-600">Ball centre</dt>
+              <dd className="flex items-center gap-2 font-mono tabular-nums">
+                <span className={ballSeed ? 'text-emerald-700 font-medium' : 'text-slate-400'}>
+                  {ballSeed ? `✓ Cell ${ballCellLabel}` : '○ Not set'}
+                </span>
+                {ballSeed && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBallSeed(null);
+                      setBallCellLabel(null);
+                      setBallStatus(
+                        'Ball centre cleared. Click the ball centre on the gridded camera frame.'
+                      );
+                    }}
+                    className="font-sans text-[11px] text-slate-500 hover:text-slate-900 underline"
+                  >
+                    Clear
+                  </button>
+                )}
+              </dd>
+            </div>
+          </dl>
+
+          <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded p-2.5 leading-relaxed">
+            {clickMode === 'person'
+              ? personStatus
+              : clickMode === 'ball'
+                ? ballStatus
+                : 'Switch to Select Person or Select Ball to mark this visitor on the gridded camera frame.'}
+          </p>
+        </section>
+
+        {/* Step 4: Analyse Single Kick & Next Person */}
         <section className="p-5">
           <h2 className="text-sm font-semibold text-slate-900 mb-3">
-            3. Analyse Single Kick
+            4. Analyse &amp; Next Person
           </h2>
 
           <div className="grid grid-cols-2 gap-3 mb-4">
@@ -1716,7 +1788,7 @@ export const AnalyserWorkspace: React.FC = () => {
               type="button"
               disabled={!videoUrl || !personSeed || !ballSeed || isAnalysing}
               onClick={handleRunAnalysis}
-              className="w-full px-4 py-2.5 text-xs font-semibold text-white bg-emerald-600 rounded-md hover:bg-emerald-700 transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+              className="w-full px-4 py-2.5 text-xs font-semibold text-white bg-emerald-600 rounded-md hover:bg-emerald-700 transition-colors disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
             >
               {isAnalysing ? 'Analysing Recorded Kick...' : 'Analyse Penalty Kick'}
             </button>
@@ -1724,11 +1796,14 @@ export const AnalyserWorkspace: React.FC = () => {
             <button
               type="button"
               onClick={handleNextPerson}
-              className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-md hover:bg-slate-200 transition-colors"
+              className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-md hover:bg-slate-200 transition-colors whitespace-nowrap"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               Next Person (Recalibrate Person &amp; Ball)
             </button>
+            <p className="text-[11px] text-slate-500 leading-relaxed">
+              Retains locked Reference Object, Known Length, and Post 1 &amp; 2 lengths; clears only Person and Ball centre.
+            </p>
           </div>
 
           {analysisProgress && (
@@ -1772,9 +1847,17 @@ export const AnalyserWorkspace: React.FC = () => {
       <div className="space-y-6 min-w-0">
         <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 border-b border-slate-200 bg-slate-50/70">
-            <div className="flex items-center gap-2 text-xs text-slate-600">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
               <span className="font-semibold text-slate-900">
                 {videoUrl ? 'Recorded Kick Replay' : 'Gridded Camera Frame'}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span
+                className={`font-mono tabular-nums ${
+                  sessionActive ? 'text-emerald-700 font-medium' : 'text-slate-500'
+                }`}
+              >
+                {sessionActive ? 'Session Active' : 'Session Setup'}
               </span>
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">
@@ -1868,7 +1951,7 @@ export const AnalyserWorkspace: React.FC = () => {
                     Gridded Camera Frame Pane
                   </p>
                   <p className="text-xs text-slate-300 mt-1.5 max-w-md leading-relaxed">
-                    Activate your stationary camera to display the live feed inside this 12×8 grid, then click directly on the football to lock tracking onto it.
+                    Activate your stationary camera to display the live feed inside this 12×8 grid. Lock session parameters once, then click the person and ball centre for each kick.
                   </p>
                   <button
                     type="button"
@@ -2224,6 +2307,31 @@ export const AnalyserWorkspace: React.FC = () => {
                           : ''}
                       </td>
                     </tr>
+                    {calibration && (
+                      <tr>
+                        <td className="py-2 text-slate-500">Session reference scale</td>
+                        <td className="py-2 text-right font-mono tabular-nums text-slate-900">
+                          {calibration.referenceLabel} ({calibration.knownLengthM.toFixed(2)} m ·{' '}
+                          {calibration.pixelToMetreRatio.toFixed(5)} m/px)
+                        </td>
+                      </tr>
+                    )}
+                    {hasPostLengthsReady && (
+                      <tr>
+                        <td className="py-2 text-slate-500">Session post lengths</td>
+                        <td className="py-2 text-right font-mono tabular-nums text-slate-900">
+                          P1 {post1LenNum.toFixed(2)} m · P2 {post2LenNum.toFixed(2)} m
+                        </td>
+                      </tr>
+                    )}
+                    {personCellLabel && (
+                      <tr>
+                        <td className="py-2 text-slate-500">Selected person target</td>
+                        <td className="py-2 text-right font-mono tabular-nums text-slate-900">
+                          Cell {personCellLabel}
+                        </td>
+                      </tr>
+                    )}
                     {goalCalibration && (() => {
                       const g = getGoalGeometrySummary(
                         goalCalibration,

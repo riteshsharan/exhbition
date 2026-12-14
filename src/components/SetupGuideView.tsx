@@ -155,13 +155,13 @@ export const SetupGuideView: React.FC = () => {
           03. Tests, Launch &amp; OpenVINO Benchmark
         </h3>
         <CommandBlock
-          title="Run unit tests for both the click ball tracker and kinematics pipeline"
-          command={`python -m unittest test_pipeline.py test_ball_tracker.py -v`}
+          title="Run unit tests for tracker, kinematics, goal detection, and session calibration"
+          command={`python -m unittest test_pipeline.py test_ball_tracker.py test_goal_detection.py test_session_state.py -v`}
         />
         <CommandBlock
           title="Launch the live Gradio exhibition booth app"
           command={`python app.py`}
-          note="Opens at http://127.0.0.1:7860. Workflow: Test Camera & Grab Frame -> Click the ball -> Start Recording (~1 s before kick) -> Stop Recording -> Analyse Penalty Kick -> Reset for Next Visitor."
+          note="Opens at http://127.0.0.1:7860. Workflow: Test Camera & Grab Frame -> Configure Reference Object, Known Length, Post 1 & Post 2 lengths -> Start Session -> Select Person & Ball -> Start/Stop Recording -> Analyse -> Next Person (keeps session calibration locked)."
         />
         <CommandBlock
           title="Benchmark ball_tracker.py + YOLOv8n-Pose (PyTorch CPU vs OpenVINO)"
