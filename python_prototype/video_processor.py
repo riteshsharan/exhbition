@@ -80,16 +80,23 @@ class PenaltyAnalysisReport:
         foot_km_h = cal.px_per_sec_to_km_per_h(foot_px_s) if cal else None
 
         low_conf = self.scorecard.low_confidence
+        kick_again = self.scorecard.kick_again
 
         return {
             "scorecard": {
                 "overall_prototype_index": (
-                    "low confidence" if low_conf else self.scorecard.overall_score
+                    "kick again"
+                    if kick_again
+                    else "low confidence"
+                    if low_conf
+                    else self.scorecard.overall_score
                 ),
                 "raw_overall_score": (
                     "low confidence" if low_conf else self.scorecard.raw_overall_score
                 ),
                 "miss_penalty_applied": self.scorecard.miss_penalty_applied,
+                "kick_again": kick_again,
+                "kick_again_reason": self.scorecard.kick_again_reason,
                 "form_score": "low confidence" if low_conf else self.scorecard.form_score,
                 "technique_score": "low confidence" if low_conf else self.scorecard.technique_score,
                 "power_score": "low confidence" if low_conf else self.scorecard.power_score,

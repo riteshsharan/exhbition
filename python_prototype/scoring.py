@@ -20,6 +20,7 @@ Important methodological disclosures:
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+import math
 from typing import TYPE_CHECKING, List, Optional
 
 from ball_detector import BallAnalysisSummary
@@ -55,6 +56,8 @@ class PerformanceScorecard:
     disclaimer: str = PROVISIONAL_DISCLAIMER
     raw_overall_score: Optional[int] = None
     miss_penalty_applied: bool = False
+    kick_again: bool = False
+    kick_again_reason: Optional[str] = None
 
 
 def _clamp_score(value: float) -> int:
@@ -215,25 +218,80 @@ def compute_performance_scorecard(
     )
 
 
+def _round_half_up(value: float) -> int:
+    """Round non-negative score values using standard half-up rounding (x.5 -> x + 1)."""
+    return int(math.floor(value + 0.5 + 1e-9))
+
+
+def is_result_unconfirmed(goal_result: Optional[GoalDetectionResult]) -> bool:
+    """Return True when the camera could not confirm whether the kick scored or missed."""
+    if goal_result is None:
+        return False
+
+    if goal_result.status == "UNCERTAIN":
+        return True
+
+    if goal_result.status == "NO_GOAL":
+        if goal_result.confidence == "LOW":
+            return True
+        diagnostics = goal_result.diagnostics or {}
+        if diagnostics.get("in_flight_frames") == 0:
+            return True
+
+    return False
+
+
 def apply_miss_penalty(
     scorecard: PerformanceScorecard,
     goal_result: Optional[GoalDetectionResult],
     config: AnalyserConfig,
 ) -> PerformanceScorecard:
-    """Apply an Overall-only score penalty when a kick misses the goal.
+    """Adjust Overall score based on goal outcome without altering component scores.
 
-    Form, Technique, and Power scores are never modified. Only `overall_score`
-    is reduced when `goal_result` reports a genuine missed kick (`status == "NO_GOAL"`
-    with in-flight ball movement) at HIGH or MEDIUM confidence.
+    1. If `is_result_unconfirmed(goal_result)` is True, the attempt is flagged
+       `kick_again=True` and `overall_score` is set to None (preserving
+       `raw_overall_score`, Form, Technique, and Power).
+    2. Otherwise, if `goal_result` reports a confirmed miss (`status == "NO_GOAL"`
+       at HIGH or MEDIUM confidence), `overall_score` is reduced by the configured
+       factor (rounded half-up) and capped, leaving Form, Technique, and Power
+       untouched.
+    3. `GOAL`, `NOT_CALIBRATED`, and `None` leave the scorecard unchanged.
     """
-    if goal_result is None or scorecard.overall_score is None:
+    if goal_result is None:
+        return scorecard
+
+    raw_overall = (
+        scorecard.raw_overall_score
+        if scorecard.raw_overall_score is not None
+        else scorecard.overall_score
+    )
+
+    if is_result_unconfirmed(goal_result):
+        diagnostics = goal_result.diagnostics or {}
+        if goal_result.status == "NO_GOAL" and diagnostics.get("in_flight_frames") == 0:
+            reason = (
+                "Result could not be confirmed (no in-flight ball movement detected). "
+                "Please kick again."
+            )
+        else:
+            reason = "Result could not be confirmed (ball path unclear). Please kick again."
+
+        updated_notes = list(scorecard.notes)
+        updated_notes.append(reason)
+        return replace(
+            scorecard,
+            overall_score=None,
+            raw_overall_score=raw_overall,
+            miss_penalty_applied=False,
+            kick_again=True,
+            kick_again_reason=reason,
+            notes=updated_notes,
+        )
+
+    if scorecard.overall_score is None:
         return scorecard
 
     if goal_result.status != "NO_GOAL":
-        return scorecard
-
-    diagnostics = goal_result.diagnostics or {}
-    if diagnostics.get("in_flight_frames") == 0:
         return scorecard
 
     confidence = goal_result.confidence
@@ -243,20 +301,10 @@ def apply_miss_penalty(
     elif confidence == "MEDIUM":
         factor = config.miss_penalty_factor_medium
         cap = config.miss_score_cap_medium
-    elif confidence == "LOW":
-        if config.miss_penalty_factor_low >= 1.0 and config.miss_score_cap_low >= 100:
-            return scorecard
-        factor = config.miss_penalty_factor_low
-        cap = config.miss_score_cap_low
     else:
         return scorecard
 
-    raw_overall = (
-        scorecard.raw_overall_score
-        if scorecard.raw_overall_score is not None
-        else scorecard.overall_score
-    )
-    scaled = int(round(raw_overall * factor))
+    scaled = _round_half_up(raw_overall * factor)
     penalised = max(0, min(raw_overall, min(int(cap), scaled)))
 
     updated_notes = list(scorecard.notes)
@@ -267,5 +315,7 @@ def apply_miss_penalty(
         overall_score=penalised,
         raw_overall_score=raw_overall,
         miss_penalty_applied=True,
+        kick_again=False,
+        kick_again_reason=None,
         notes=updated_notes,
     )
