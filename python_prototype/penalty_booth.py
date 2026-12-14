@@ -78,12 +78,13 @@ CONFIG = {
     "KICK_TIMEOUT_SEC": 4.0,           # No crossing within 4.0 s -> MISS
 
     # --- Goal-Line Geometry & Crossing Detection ---
-    "DEFAULT_GOAL_WIDTH_M": 2.0,       # Real goal height/width in metres (--goal-width)
+    "DEFAULT_GOAL_WIDTH_M": 2.0,       # Real distance in metres between the two posts (--goal-width)
     "OPENING_T_TOLERANCE": 0.04,       # Small tolerance at segment ends A and B
-    "GOAL_LINE_AREA_PX": 65.0,         # Proximity to x=0 line treated as WIDE/OVER on timeout
+    "GOAL_LINE_AREA_PX": 65.0,         # Proximity to x=0 line treated as WIDE on timeout
     "NET_OCCLUSION_DIST_PX": 80.0,     # Ball lost approaching opening -> probable crossing
-    "RADIUS_NEAR_POST_RATIO": 1.15,    # Optional depth cue when ball grows/shrinks laterally
-    "RADIUS_FAR_POST_RATIO": 0.85,
+    "FORCE_TWO_POST_MODE": False,      # Set True to force horizontal two-post mode if camera angle causes vertical misclassification
+    "PLACEMENT_LEFT_CORNER_MAX_T": 0.30,   # Position t <= 0.30 along line is Left corner
+    "PLACEMENT_RIGHT_CORNER_MIN_T": 0.70,  # Position t >= 0.70 along line is Right corner
 
     # --- Simple 0-100 Score Weights & Thresholds (tune freely) ---
     # 1) Outcome sub-score (0..100)
@@ -98,7 +99,7 @@ CONFIG = {
     # 3) Accuracy sub-score (0..100): corners score highest, dead centre scores lowest
     "SCORE_ACCURACY_CENTRE_MIN": 35.0,  # Dead-centre GOAL accuracy sub-score
     "SCORE_ACCURACY_CORNER_MAX": 100.0, # Corner GOAL accuracy sub-score
-    "SCORE_ACCURACY_CLOSE_MAX": 40.0,   # Max accuracy points for WIDE/OVER right near post/bar
+    "SCORE_ACCURACY_CLOSE_MAX": 40.0,   # Max accuracy points for WIDE right near post
 
     # Average weights across Outcome, Power, Accuracy (each sub-score is 0..100)
     "WEIGHT_OUTCOME": 1.0,
@@ -107,6 +108,31 @@ CONFIG = {
 
     # Guarantee that a MISS always finishes strictly below 40
     "SCORE_MISS_MAX_FINAL": 39,
+
+    # --- Speed Descriptor Bands ---
+    "SPEED_BANDS": [
+        (35.0, "Gentle"),              # Speed < 35 km/h
+        (55.0, "Solid"),               # 35 <= Speed < 55 km/h
+        (75.0, "Powerful"),            # 55 <= Speed < 75 km/h
+        (float("inf"), "Rocket"),      # Speed >= 75 km/h
+    ],
+
+    # --- Outcome-based Rank Titles ---
+    "RANK_TITLE_WIDE": "SO CLOSE",      # Title for WIDE outcome
+    "RANK_TITLE_MISS": "TRY AGAIN",     # Title for MISS outcome
+
+    # --- Coaching Tips for Result Screen ---
+    "TIP_HIGH_SCORE_THRESHOLD": 75,     # Threshold for GOAL where both Power & Accuracy sub-scores are high
+    "TIPS": {
+        "WIDE": "Point your standing foot at your target and keep your head still.",
+        "MISS": "Try again: pick your corner before the run-up and aim inside the posts.",
+        "GOAL_LOW_POWER": "Strike through the middle of the ball and follow through.",
+        "GOAL_LOW_ACCURACY": "Aim for the corners. The keeper covers the middle.",
+        "GOAL_HIGH_PERFORMANCE": "Now go for the very corner for the maximum score.",
+    },
+
+    # --- Daily Rank Tracking ---
+    "SHOW_RANK_TODAY": False,           # When True, shows '#N of M today' on GOAL results
 
     # --- Hype Result Screen & Outputs ---
     "RESULT_OVERLAY_DURATION_SEC": 6.0, # Full-frame hype screen duration & GOAL border pulse
@@ -138,6 +164,35 @@ class CrossingResult:
     detail_label: str                            # Short corner/location label for result screen
 
 
+class ScoreResult(int):
+    """
+    Subclass of int that carries the three sub-scores (Outcome, Power, Accuracy/Placement)
+    while remaining fully backward compatible with int comparisons, hashing, and formatting.
+    Supports 4-element unpacking: final_score, outcome, power, placement = res
+    """
+    outcome: int
+    power: int
+    accuracy: int
+    placement: int
+
+    def __new__(cls, val: int, outcome: float, power: float, accuracy: float) -> "ScoreResult":
+        obj = super().__new__(cls, val)
+        obj.outcome = int(round(outcome))
+        obj.power = int(round(power))
+        obj.accuracy = int(round(accuracy))
+        obj.placement = obj.accuracy
+        return obj
+
+    def __iter__(self):
+        return iter((int(self), self.outcome, self.power, self.accuracy))
+
+    def __getitem__(self, index: int) -> int:
+        return (int(self), self.outcome, self.power, self.accuracy)[index]
+
+    def __len__(self) -> int:
+        return 4
+
+
 @dataclass
 class PenaltyRecord:
     timestamp_iso: str
@@ -148,6 +203,9 @@ class PenaltyRecord:
     detail_line: str
     crossing_point: Optional[Tuple[float, float]]
     trail: List[Tuple[float, float]]
+    sub_scores: Tuple[int, int, int] = (0, 0, 0) # Outcome, Power, Accuracy/Placement (0-100)
+    tip: str = ""                                # Short coaching tip line
+    rank_today: str = ""                         # Optional daily rank string (e.g. '#2 of 10 today')
 
 
 def _draw_text(
@@ -192,6 +250,61 @@ def _draw_centered_box_text(
     cv2.addWeighted(overlay, bg_alpha, img, 1.0 - bg_alpha, 0, img)
     cv2.putText(img, text, (tx, ty), face, scale, color, thickness, cv2.LINE_AA)
     return (x1, y1, x2, y2)
+
+
+def _draw_wrapped_tip(
+    img: "np.ndarray",
+    text: str,
+    center_y: int,
+    scale: float,
+    color: Tuple[int, int, int] = (220, 230, 242),
+    thickness: int = 1,
+    max_width_ratio: float = 0.86,
+) -> None:
+    """Draw a 1- or 2-line tip centered horizontally, guaranteed to fit within frame width."""
+    if not text or cv2 is None:
+        return
+    h, w = img.shape[:2]
+    face = cv2.FONT_HERSHEY_SIMPLEX
+    max_w = int(w * max_width_ratio)
+
+    words = text.split()
+    (tw, th), _ = cv2.getTextSize(text, face, scale, thickness)
+    if tw <= max_w:
+        lines = [text]
+    else:
+        best_diff = float("inf")
+        best_lines = [text]
+        for i in range(1, len(words)):
+            l1 = " ".join(words[:i])
+            l2 = " ".join(words[i:])
+            w1 = cv2.getTextSize(l1, face, scale, thickness)[0][0]
+            w2 = cv2.getTextSize(l2, face, scale, thickness)[0][0]
+            diff = abs(w1 - w2)
+            if max(w1, w2) <= max_w and diff < best_diff:
+                best_diff = diff
+                best_lines = [l1, l2]
+        if best_diff == float("inf"):
+            mid = max(1, len(words) // 2)
+            best_lines = [" ".join(words[:mid]), " ".join(words[mid:])]
+        lines = best_lines
+
+        # Guarantee fit by scaling down if needed
+        for _ in range(6):
+            max_line_w = max(cv2.getTextSize(l, face, scale, thickness)[0][0] for l in lines)
+            if max_line_w > max_w and scale > 0.35:
+                scale *= 0.90
+            else:
+                break
+
+    line_height = int(th * 1.5 + 4)
+    total_h = len(lines) * line_height
+    start_y = max(th + 6, center_y - total_h // 2 + th)
+    for idx, line in enumerate(lines):
+        (lw, lh), _ = cv2.getTextSize(line, face, scale, thickness)
+        lx = max(12, (w - lw) // 2)
+        ly = start_y + idx * line_height
+        _draw_text(img, line, (lx, ly), scale, color, thickness, font=face)
 
 
 # =============================================================================
@@ -754,7 +867,10 @@ class GoalLineDetector:
     ) -> None:
         ax, ay, bx, by = float(line_a[0]), float(line_a[1]), float(line_b[0]), float(line_b[1])
         # In image coordinates (y downward): if predominantly vertical, orient A = bottom, B = top
-        self.is_vertical_post = abs(ay - by) >= abs(ax - bx)
+        if CONFIG.get("FORCE_TWO_POST_MODE", False):
+            self.is_vertical_post = False
+        else:
+            self.is_vertical_post = abs(ay - by) >= abs(ax - bx)
         if self.is_vertical_post and ay < by:
             ax, ay, bx, by = bx, by, ax, ay
 
@@ -867,36 +983,33 @@ class GoalLineDetector:
         return None
 
     def _describe_goal_spot(
-        self, t: float, radius_now: float, initial_radius: float
+        self, t: float, radius_now: float = 20.0, initial_radius: float = 20.0
     ) -> str:
         """Create a clean human-friendly corner description for the result screen."""
-        if not self.is_vertical_post:
-            if t <= 0.30:
-                return "Left corner"
-            if t >= 0.70:
-                return "Right corner"
-            return "Centre"
-
-        vert = "Top" if t >= 0.67 else "Bottom" if t <= 0.33 else "Mid"
-        side = ""
-        if initial_radius > 2.0 and radius_now > 2.0:
-            ratio = radius_now / initial_radius
-            if ratio >= CONFIG["RADIUS_NEAR_POST_RATIO"]:
-                side = " near"
-            elif ratio <= CONFIG["RADIUS_FAR_POST_RATIO"]:
-                side = " far"
-
-        if vert == "Mid" and not side:
-            return "Dead centre"
-        if vert in ("Top", "Bottom"):
-            return f"{vert}{side} corner"
-        return f"{vert}{side} target"
+        left_max = float(CONFIG.get("PLACEMENT_LEFT_CORNER_MAX_T", 0.30))
+        right_min = float(CONFIG.get("PLACEMENT_RIGHT_CORNER_MIN_T", 0.70))
+        if t <= left_max:
+            return "Left corner"
+        if t >= right_min:
+            return "Right corner"
+        return "Centre"
 
 
 # =============================================================================
 # 4. Scoring & Hype Result Screen
 # =============================================================================
-def get_rank_title(score: int) -> str:
+def get_rank_title(score: int, verdict: Optional[str] = None) -> str:
+    """
+    Return hype rank title.
+    For WIDE returns CONFIG['RANK_TITLE_WIDE'] ('SO CLOSE').
+    For MISS returns CONFIG['RANK_TITLE_MISS'] ('TRY AGAIN').
+    For GOAL (or when verdict is None/omitted for backward compatibility),
+    uses score thresholds.
+    """
+    if verdict == "WIDE":
+        return str(CONFIG.get("RANK_TITLE_WIDE", "SO CLOSE"))
+    if verdict == "MISS":
+        return str(CONFIG.get("RANK_TITLE_MISS", "TRY AGAIN"))
     if score >= 90:
         return "LEGEND"
     if score >= 75:
@@ -908,12 +1021,69 @@ def get_rank_title(score: int) -> str:
     return "KEEP PRACTISING"
 
 
-def load_best_score_today(csv_path: str) -> int:
-    """Read today's highest recorded score from results.csv if it exists."""
+def get_speed_word(speed_kmh: float) -> str:
+    """Return a descriptive speed word from CONFIG['SPEED_BANDS'] (e.g. Gentle, Solid, Powerful, Rocket)."""
+    bands = CONFIG.get("SPEED_BANDS", [
+        (35.0, "Gentle"),
+        (55.0, "Solid"),
+        (75.0, "Powerful"),
+        (float("inf"), "Rocket"),
+    ])
+    for upper_bound, word in bands:
+        if speed_kmh < upper_bound:
+            return word
+    return "Rocket"
+
+
+def get_tip(verdict: str, power_sub: float, accuracy_sub: float) -> str:
+    """
+    Select coaching tip based on outcome and sub-scores.
+    Selection rules:
+    - WIDE: Point your standing foot at your target and keep your head still.
+    - MISS: Try again: pick your corner before the run-up and aim inside the posts.
+    - GOAL where both Power & Accuracy >= TIP_HIGH_SCORE_THRESHOLD (default 75):
+      Now go for the very corner for the maximum score.
+    - GOAL where Power < Accuracy:
+      Strike through the middle of the ball and follow through.
+    - GOAL where Accuracy is lower (ties go to Power):
+      Aim for the corners. The keeper covers the middle.
+    """
+    tips = CONFIG.get("TIPS", {})
+    def _lookup(key: str, fallback: str) -> str:
+        if isinstance(tips, dict):
+            return tips.get(key, fallback)
+        if isinstance(tips, (list, tuple)):
+            mapping = {
+                "WIDE": 0,
+                "MISS": 1,
+                "GOAL_LOW_POWER": 2,
+                "GOAL_LOW_ACCURACY": 3,
+                "GOAL_HIGH_PERFORMANCE": 4,
+            }
+            idx = mapping.get(key, 0)
+            if idx < len(tips):
+                return str(tips[idx])
+        return fallback
+
+    if verdict == "WIDE":
+        return _lookup("WIDE", "Point your standing foot at your target and keep your head still.")
+    if verdict == "MISS":
+        return _lookup("MISS", "Try again: pick your corner before the run-up and aim inside the posts.")
+
+    high_threshold = float(CONFIG.get("TIP_HIGH_SCORE_THRESHOLD", 75))
+    if power_sub >= high_threshold and accuracy_sub >= high_threshold:
+        return _lookup("GOAL_HIGH_PERFORMANCE", "Now go for the very corner for the maximum score.")
+    if power_sub < accuracy_sub:
+        return _lookup("GOAL_LOW_POWER", "Strike through the middle of the ball and follow through.")
+    return _lookup("GOAL_LOW_ACCURACY", "Aim for the corners. The keeper covers the middle.")
+
+
+def load_today_scores(csv_path: str) -> List[int]:
+    """Read today's recorded scores from results.csv. Returns empty list on missing/corrupt/locked file."""
     if not os.path.isfile(csv_path):
-        return 0
+        return []
     today_prefix = datetime.now().strftime("%Y-%m-%d")
-    best = 0
+    scores: List[int] = []
     try:
         with open(csv_path, "r", newline="", encoding="utf-8") as fh:
             reader = csv.DictReader(fh)
@@ -921,12 +1091,32 @@ def load_best_score_today(csv_path: str) -> int:
                 ts = (row.get("time") or row.get("timestamp") or "").strip()
                 if ts.startswith(today_prefix):
                     try:
-                        best = max(best, int(float(row.get("score", 0))))
+                        scores.append(int(float(row.get("score", 0))))
                     except (TypeError, ValueError):
                         pass
-    except OSError:
+    except Exception:
         pass
-    return best
+    return scores
+
+
+def compute_rank_today(current_score: int, today_scores: List[int]) -> Tuple[int, int]:
+    """
+    Compute 1-based rank by score among all of today's logged kicks.
+    Returns (rank_N, total_M).
+    Handles today_scores whether current_score is already in it or not.
+    """
+    all_scores = list(today_scores)
+    if not all_scores or current_score not in all_scores:
+        all_scores.append(current_score)
+    m = len(all_scores)
+    n = sum(1 for s in all_scores if s > current_score) + 1
+    return n, m
+
+
+def load_best_score_today(csv_path: str) -> int:
+    """Read today's highest recorded score from results.csv if it exists."""
+    scores = load_today_scores(csv_path)
+    return max(scores) if scores else 0
 
 
 class ResultPanel:
@@ -937,11 +1127,13 @@ class ResultPanel:
         result: str,
         speed_kmh: float,
         t_along_line: Optional[float],
-    ) -> int:
+    ) -> ScoreResult:
         """
         Final score = weighted average of 0-100 sub-scores (Outcome, Power, Accuracy),
         rounded to a whole number. All weights & thresholds live in CONFIG.
         A MISS always stays strictly below 40.
+        Returns a ScoreResult (int subclass) with outcome, power, and accuracy/placement
+        sub-scores (0-100 each), backward-compatible with int comparisons.
         """
         # 1. Outcome sub-score
         if result == "GOAL":
@@ -979,7 +1171,7 @@ class ResultPanel:
         final_score = max(0, min(100, final_score))
         if result == "MISS":
             final_score = min(final_score, int(CONFIG["SCORE_MISS_MAX_FINAL"]))
-        return final_score
+        return ScoreResult(final_score, outcome_sub, power_sub, accuracy_sub)
 
     @staticmethod
     def draw_trail_and_crossing(
@@ -1052,19 +1244,67 @@ class ResultPanel:
             cv2.rectangle(canvas, (6, 6), (w - 7, h - 7), border_col, 14)
 
         # Count-up score animation over ~1.5 s
+        score_val = int(record.score)
+        out_raw = getattr(record.score, "outcome", record.sub_scores[0])
+        pow_raw = getattr(record.score, "power", record.sub_scores[1])
+        acc_raw = getattr(record.score, "placement", record.sub_scores[2])
+
         if for_snapshot or elapsed_sec >= CONFIG["SCORE_COUNTUP_SEC"]:
-            shown_score = record.score
+            shown_score = score_val
+            shown_out = out_raw
+            shown_pow = pow_raw
+            shown_acc = acc_raw
         else:
             frac = max(0.0, min(1.0, elapsed_sec / max(0.1, float(CONFIG["SCORE_COUNTUP_SEC"]))))
             eased = 1.0 - (1.0 - frac) ** 2
-            shown_score = int(round(record.score * eased))
+            shown_score = int(round(score_val * eased))
+            shown_out = int(round(out_raw * eased))
+            shown_pow = int(round(pow_raw * eased))
+            shown_acc = int(round(acc_raw * eased))
 
         # Big readable typography proportioned to frame height
         s_factor = max(0.65, min(1.3, h / 720.0))
-        _draw_centered_box_text(canvas, headline, int(h * 0.24), 2.8 * s_factor, accent, max(4, int(6 * s_factor)), pad_x=42, pad_y=20)
-        _draw_centered_box_text(canvas, f"{shown_score} / 100", int(h * 0.48), 3.1 * s_factor, (255, 255, 255), max(4, int(7 * s_factor)), pad_x=46, pad_y=22)
-        _draw_centered_box_text(canvas, record.rank_title, int(h * 0.67), 1.45 * s_factor, accent, max(2, int(4 * s_factor)), pad_x=32, pad_y=14)
-        _draw_centered_box_text(canvas, record.detail_line, int(h * 0.81), 1.0 * s_factor, (235, 240, 246), max(2, int(2 * s_factor)), pad_x=26, pad_y=12)
+        _draw_centered_box_text(canvas, headline, int(h * 0.20), 2.7 * s_factor, accent, max(4, int(6 * s_factor)), pad_x=42, pad_y=18)
+        _draw_centered_box_text(canvas, f"{shown_score} / 100", int(h * 0.42), 3.0 * s_factor, (255, 255, 255), max(4, int(7 * s_factor)), pad_x=46, pad_y=20)
+
+        # Score breakdown under score: Result, Power, Placement (0-100 each)
+        breakdown_txt = f"Result {shown_out}   Power {shown_pow}   Placement {shown_acc}"
+        _draw_centered_box_text(
+            canvas,
+            breakdown_txt,
+            int(h * 0.53),
+            0.70 * s_factor,
+            (210, 224, 238),
+            max(1, int(2 * s_factor)),
+            pad_x=24,
+            pad_y=8,
+            bg_alpha=0.72,
+            font=cv2.FONT_HERSHEY_DUPLEX,
+        )
+
+        _draw_centered_box_text(canvas, record.rank_title, int(h * 0.65), 1.35 * s_factor, accent, max(2, int(4 * s_factor)), pad_x=32, pad_y=12)
+        _draw_centered_box_text(canvas, record.detail_line, int(h * 0.75), 0.95 * s_factor, (235, 240, 246), max(2, int(2 * s_factor)), pad_x=26, pad_y=10)
+
+        # Rank today (GOAL only, when SHOW_RANK_TODAY is enabled) and tip line
+        if record.rank_today and record.result == "GOAL":
+            _draw_centered_box_text(
+                canvas,
+                record.rank_today,
+                int(h * 0.83),
+                0.78 * s_factor,
+                accent,
+                max(1, int(2 * s_factor)),
+                pad_x=20,
+                pad_y=6,
+                bg_alpha=0.65,
+                font=cv2.FONT_HERSHEY_DUPLEX,
+            )
+            if record.tip:
+                _draw_wrapped_tip(canvas, record.tip, int(h * 0.88), 0.54 * s_factor, (220, 230, 242), 1)
+        else:
+            # WIDE, MISS, or SHOW_RANK_TODAY disabled: tip takes rank's place
+            if record.tip:
+                _draw_wrapped_tip(canvas, record.tip, int(h * 0.84), 0.58 * s_factor, (220, 230, 242), 1)
 
         # Today's best score in top-right corner
         best_txt = f"BEST TODAY: {best_today} / 100"
@@ -1153,8 +1393,9 @@ class KickStateMachine:
         self.result_record: Optional[PenaltyRecord] = None
         self._result_base_frame: Optional["np.ndarray"] = None
         self._result_timestamp: float = 0.0
-        self.best_today_score: int = load_best_score_today(CONFIG["RESULTS_CSV_PATH"])
-        self.status_hint = "Click goal post point A (e.g. bottom of pole)"
+        self.today_scores: List[int] = load_today_scores(CONFIG["RESULTS_CSV_PATH"])
+        self.best_today_score: int = max(self.today_scores) if self.today_scores else load_best_score_today(CONFIG["RESULTS_CSV_PATH"])
+        self.status_hint = "Click left post, then right post (at the same height)"
 
     def on_mouse(self, event: int, x: int, y: int, frame: Optional["np.ndarray"], timestamp: float) -> None:
         if frame is None:
@@ -1163,7 +1404,7 @@ class KickStateMachine:
         if self.state == self.STATE_SETUP_GOAL and event == cv2.EVENT_LBUTTONDOWN:
             self.goal_clicks.append((x, y))
             if len(self.goal_clicks) == 1:
-                self.status_hint = "Click goal post point B (top / crossbar)"
+                self.status_hint = "Click right post (at the same height)"
             else:
                 try:
                     self.goal_detector = GoalLineDetector(
@@ -1175,7 +1416,7 @@ class KickStateMachine:
                     self.status_hint = "Click on the ball (or drag a small box around it)"
                 except ValueError:
                     self.goal_clicks.clear()
-                    self.status_hint = "Goal points too close. Click goal post point A again"
+                    self.status_hint = "Goal points too close. Click left post again"
             return
 
         # Allow clicking/dragging ball during SETUP_BALL, or directly when ball is lost in READY
@@ -1220,7 +1461,7 @@ class KickStateMachine:
             self._ball_drag_start = None
             self._ball_drag_curr = None
             self.state = self.STATE_SETUP_GOAL
-            self.status_hint = "Click goal post point A (e.g. bottom of pole)"
+            self.status_hint = "Click left post, then right post (at the same height)"
         elif key == ord("b"):
             self.ball_tracker = BallTracker()
             self.result_record = None
@@ -1229,7 +1470,7 @@ class KickStateMachine:
             self._ball_drag_curr = None
             if self.goal_detector is None:
                 self.state = self.STATE_SETUP_GOAL
-                self.status_hint = "Click goal post point A (e.g. bottom of pole)"
+                self.status_hint = "Click left post, then right post (at the same height)"
             else:
                 self.state = self.STATE_SETUP_BALL
                 self.status_hint = "Click on the ball (or drag a small box around it)"
@@ -1240,14 +1481,14 @@ class KickStateMachine:
             self._peak_speed_px_s, self._kick_trail = 0.0, []
             if self.goal_detector is None:
                 self.state = self.STATE_SETUP_GOAL
-                self.status_hint = "Click goal post point A (e.g. bottom of pole)"
+                self.status_hint = "Click left post, then right post (at the same height)"
             else:
                 self.ball_tracker = BallTracker()
                 self.state = self.STATE_SETUP_BALL
                 self.status_hint = "Next visitor: Click on the ball, then press [SPACE]"
         elif key == ord(" "):
             if self.goal_detector is None:
-                self.status_hint = "Select the goal post first (2 clicks: A and B)."
+                self.status_hint = "Select the goal posts first (left post, then right post at the same height)."
             elif not self.ball_tracker.is_initialized or self.ball_tracker.is_lost:
                 self.status_hint = "Click on the ball first before pressing [SPACE]."
             elif self.state in (self.STATE_SETUP_BALL, self.STATE_READY):
@@ -1420,25 +1661,42 @@ class KickStateMachine:
 
     def _latch_result(self, frame: "np.ndarray", crossing: CrossingResult, timestamp: float) -> None:
         assert self.goal_detector is not None
+        verdict = "WIDE" if crossing.verdict == "OVER" else crossing.verdict
+
         speed_kmh = self.goal_detector.px_speed_to_kmh(self._peak_speed_px_s)
-        score = ResultPanel.compute_score(crossing.verdict, speed_kmh, crossing.t_along_line)
-        rank = get_rank_title(score)
-        detail = f"Speed {speed_kmh:.0f} km/h | {crossing.detail_label}"
+        score = ResultPanel.compute_score(verdict, speed_kmh, crossing.t_along_line)
+        rank = get_rank_title(int(score), verdict=verdict)
+
+        speed_word = get_speed_word(speed_kmh)
+        detail = f"{speed_kmh:.0f} km/h - {speed_word} | {crossing.detail_label}"
+
+        sub_scores = (score.outcome, score.power, score.placement)
+        tip = get_tip(verdict, score.power, score.placement)
+
+        self.today_scores.append(int(score))
+        self.best_today_score = max(self.best_today_score, int(score))
+
+        rank_today = ""
+        if CONFIG.get("SHOW_RANK_TODAY", False) and verdict == "GOAL":
+            rank_n, rank_m = compute_rank_today(int(score), self.today_scores)
+            rank_today = f"#{rank_n} of {rank_m} today"
 
         rec = PenaltyRecord(
             timestamp_iso=datetime.now().isoformat(timespec="seconds"),
-            result=crossing.verdict,
+            result=verdict,
             speed_kmh=speed_kmh,
             score=score,
             rank_title=rank,
             detail_line=detail,
             crossing_point=crossing.crossing_point,
             trail=list(self._kick_trail),
+            sub_scores=sub_scores,
+            tip=tip,
+            rank_today=rank_today,
         )
         self.result_record = rec
         self._result_base_frame = frame.copy()
         self._result_timestamp = timestamp
-        self.best_today_score = max(self.best_today_score, score)
         self.state = self.STATE_RESULT
         self.status_hint = f"{rec.result} — {rec.score}/100 ({rec.rank_title}). Press [N] for next visitor."
 
@@ -1465,13 +1723,13 @@ class KickStateMachine:
             cv2.line(frame, a, b, (0, 235, 110), 3, cv2.LINE_AA)
             cv2.circle(frame, a, 7, (0, 255, 255), -1, cv2.LINE_AA)
             cv2.circle(frame, b, 7, (0, 255, 255), -1, cv2.LINE_AA)
-            _draw_text(frame, "A", (a[0] + 10, a[1] + 4), 0.52, (0, 255, 255), 2)
-            _draw_text(frame, "B (x=0)", (b[0] + 10, max(24, b[1] - 6)), 0.52, (0, 255, 110), 2)
+            _draw_text(frame, "Left post", (a[0] + 10, a[1] + 4), 0.52, (0, 255, 255), 2)
+            _draw_text(frame, "Right post (x=0)", (b[0] + 10, max(24, b[1] - 6)), 0.52, (0, 255, 110), 2)
             return
 
         for idx, pt in enumerate(self.goal_clicks):
             cv2.circle(frame, pt, 7, (0, 235, 110), -1, cv2.LINE_AA)
-            _draw_text(frame, "A" if idx == 0 else "B", (pt[0] + 10, pt[1] - 6), 0.55, (0, 235, 110), 2)
+            _draw_text(frame, "Left post" if idx == 0 else "Right post", (pt[0] + 10, pt[1] - 6), 0.55, (0, 235, 110), 2)
 
     def _draw_status_bar(self, frame: "np.ndarray") -> None:
         h, w = frame.shape[:2]
@@ -1538,6 +1796,98 @@ def run_selftest() -> int:
     centre_goal = ResultPanel.compute_score("GOAL", 72.0, 0.50)
     corner_goal = ResultPanel.compute_score("GOAL", 72.0, 0.96)
 
+    # 9 & 10. Unchanged score formulas & sub-scores breakdown
+    sc_g20 = ResultPanel.compute_score("GOAL", 20.0, 0.50)
+    sc_g40 = ResultPanel.compute_score("GOAL", 40.0, 0.90)
+    sc_g70 = ResultPanel.compute_score("GOAL", 70.0, 0.95)
+    sc_w60 = ResultPanel.compute_score("WIDE", 60.0, -0.10)
+    sc_m60 = ResultPanel.compute_score("MISS", 60.0, None)
+
+    score_tests_ok = (
+        int(sc_g20) == 47 and
+        int(sc_g40) == 73 and
+        int(sc_g70) == 87 and
+        int(sc_w60) == 40 and
+        int(sc_m60) == 19
+    )
+
+    sub_tests_ok = (
+        sc_g20.outcome == 100 and sc_g20.power == 6 and sc_g20.placement == 35 and
+        sc_g40.outcome == 100 and sc_g40.power == 31 and sc_g40.placement == 87 and
+        sc_g70.outcome == 100 and sc_g70.power == 69 and sc_g70.placement == 94 and
+        sc_w60.outcome == 30 and sc_w60.power == 56 and sc_w60.placement == 33 and
+        sc_m60.outcome == 0 and sc_m60.power == 56 and sc_m60.placement == 0
+    )
+
+    f_sc, out_s, pow_s, acc_s = sc_g70
+    unpack_ok = (f_sc == 87 and out_s == 100 and pow_s == 69 and acc_s == 94)
+
+    # 11. Speed bands check
+    speed_bands_ok = (
+        get_speed_word(20.0) == "Gentle" and
+        get_speed_word(34.9) == "Gentle" and
+        get_speed_word(35.0) == "Solid" and
+        get_speed_word(50.0) == "Solid" and
+        get_speed_word(55.0) == "Powerful" and
+        get_speed_word(62.0) == "Powerful" and
+        get_speed_word(74.9) == "Powerful" and
+        get_speed_word(75.0) == "Rocket" and
+        get_speed_word(90.0) == "Rocket"
+    )
+
+    # 12. Titles check
+    titles_ok = (
+        get_rank_title(95, "GOAL") == "LEGEND" and
+        get_rank_title(80, "GOAL") == "STRIKER" and
+        get_rank_title(60, "GOAL") == "RISING STAR" and
+        get_rank_title(40, "GOAL") == "WEEKEND PLAYER" and
+        get_rank_title(20, "GOAL") == "KEEP PRACTISING" and
+        get_rank_title(50, "WIDE") == "SO CLOSE" and
+        get_rank_title(90, "WIDE") == "SO CLOSE" and
+        get_rank_title(39, "MISS") == "TRY AGAIN" and
+        get_rank_title(10, "MISS") == "TRY AGAIN"
+    )
+
+    # 13. Tips selection check
+    tip_wide = get_tip("WIDE", 50, 50)
+    tip_miss = get_tip("MISS", 50, 50)
+    tip_low_pow = get_tip("GOAL", 40, 65)
+    tip_low_acc = get_tip("GOAL", 65, 40)
+    tip_tie = get_tip("GOAL", 50, 50)
+    tip_high = get_tip("GOAL", 75, 80)
+    tip_high2 = get_tip("GOAL", 90, 90)
+
+    tips_ok = (
+        tip_wide == "Point your standing foot at your target and keep your head still." and
+        tip_miss == "Try again: pick your corner before the run-up and aim inside the posts." and
+        tip_low_pow == "Strike through the middle of the ball and follow through." and
+        tip_low_acc == "Aim for the corners. The keeper covers the middle." and
+        tip_tie == "Aim for the corners. The keeper covers the middle." and
+        tip_high == "Now go for the very corner for the maximum score." and
+        tip_high2 == "Now go for the very corner for the maximum score."
+    )
+
+    # 14. Rank Today check
+    sample_today = [85, 70, 50]
+    n1, m1 = compute_rank_today(90, sample_today + [90])
+    n2, m2 = compute_rank_today(75, sample_today + [75])
+    n3, m3 = compute_rank_today(70, sample_today + [70])
+    n4, m4 = compute_rank_today(40, sample_today + [40])
+
+    rank_ok = (
+        n1 == 1 and m1 == 4 and
+        n2 == 2 and m2 == 4 and
+        n3 == 2 and m3 == 4 and
+        n4 == 4 and m4 == 4
+    )
+
+    # 15. Force two-post mode check
+    old_force = CONFIG.get("FORCE_TWO_POST_MODE", False)
+    CONFIG["FORCE_TWO_POST_MODE"] = True
+    det_forced = GoalLineDetector((500.0, 560.0), (500.0, 240.0), 2.0)
+    forced_ok = not det_forced.is_vertical_post
+    CONFIG["FORCE_TWO_POST_MODE"] = old_force
+
     cases = [
         ("1. Clear crossing -> GOAL", r_clear is not None and r_clear.verdict == "GOAL"),
         ("2. Clear miss (short of line) -> None", r_miss is None),
@@ -1547,6 +1897,13 @@ def run_selftest() -> int:
         ("6. Crossing beyond post end -> WIDE", r_wide is not None and r_wide.verdict == "WIDE"),
         ("7. Scoring: MISS stays strictly below 40", miss_score < 40),
         ("8. Scoring: Corner GOAL beats centre GOAL", corner_goal > centre_goal),
+        ("9. Scoring: Unchanged final score values", score_tests_ok),
+        ("10. Scoring: Sub-scores breakdown & unpacking", sub_tests_ok and unpack_ok),
+        ("11. Speed: Descriptor bands (Gentle/Solid/Powerful/Rocket)", speed_bands_ok),
+        ("12. Titles: Outcome-based titles (GOAL/WIDE/MISS)", titles_ok),
+        ("13. Tips: Selection rules for WIDE, MISS & GOAL sub-scores", tips_ok),
+        ("14. Rank Today: Calculation with sample rows", rank_ok),
+        ("15. Goal Mode: FORCE_TWO_POST_MODE forces horizontal path", forced_ok),
     ]
     passed = 0
     for name, ok in cases:
@@ -1566,7 +1923,7 @@ def parse_args() -> argparse.Namespace:
         "--goal-width",
         type=float,
         default=CONFIG["DEFAULT_GOAL_WIDTH_M"],
-        help="Real distance in metres between goal-post clicks A and B (default: 2.0).",
+        help="Real distance in metres between the two posts (default: 2.0).",
     )
     p.add_argument("--list-cameras", action="store_true", help="List working camera indices 0-5 and exit.")
     p.add_argument("--selftest", action="store_true", help="Run segment-intersection self-tests and exit.")
