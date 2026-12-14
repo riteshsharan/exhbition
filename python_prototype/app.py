@@ -999,8 +999,19 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                     f"(Confidence: `{gd.get('confidence', 'N/A')}`) — {gd.get('reason', '')}{lim_text}"
                 )
 
+            miss_penalty_line = ""
+            if (
+                sc.get("miss_penalty_applied")
+                and not sc["low_confidence"]
+                and sc.get("raw_overall_score") is not None
+            ):
+                miss_penalty_line = (
+                    f"*Missed goal: score reduced (kick quality was {sc['raw_overall_score']} / 100)*  \n"
+                )
+
             md = (
                 f"### Prototype Performance Index: **{_fmt_score(sc['overall_prototype_index'])}**\n"
+                f"{miss_penalty_line}"
                 f"- **Form:** {_fmt_score(sc['form_score'])}\n"
                 f"- **Technique:** {_fmt_score(sc['technique_score'])}\n"
                 f"- **Power:** {_fmt_score(sc['power_score'])}\n\n"

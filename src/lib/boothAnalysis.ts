@@ -76,11 +76,11 @@ export function getSpeedWord(speedKmh: number): string {
 export function getRankTitle(score: number, verdict?: BoothVerdict | null): string {
   if (verdict === 'WIDE') return BOOTH_CONFIG.TITLE_WIDE;
   if (verdict === 'MISS') return BOOTH_CONFIG.TITLE_MISS;
-  if (score >= 90) return 'WORLD CLASS';
-  if (score >= 80) return 'TOP BINS';
-  if (score >= 65) return 'CLINICAL FINISH';
-  if (score >= 50) return 'CLEAN STRIKE';
-  return 'IN THE NET';
+  if (score >= 90) return 'LEGEND';
+  if (score >= 75) return 'STRIKER';
+  if (score >= 55) return 'RISING STAR';
+  if (score >= 35) return 'WEEKEND PLAYER';
+  return 'KEEP PRACTISING';
 }
 
 export function computeScoreBreakdown(

@@ -34,11 +34,12 @@ assert.equal(getSpeedWord(75), 'Rocket');
 assert.equal(getSpeedWord(105), 'Rocket');
 
 // 4. Rank titles per outcome
-assert.equal(getRankTitle(92, 'GOAL'), 'WORLD CLASS');
-assert.equal(getRankTitle(82, 'GOAL'), 'TOP BINS');
-assert.equal(getRankTitle(68, 'GOAL'), 'CLINICAL FINISH');
-assert.equal(getRankTitle(52, 'GOAL'), 'CLEAN STRIKE');
-assert.equal(getRankTitle(40, 'GOAL'), 'IN THE NET');
+assert.equal(getRankTitle(92, 'GOAL'), 'LEGEND');
+assert.equal(getRankTitle(80, 'GOAL'), 'STRIKER');
+assert.equal(getRankTitle(60, 'GOAL'), 'RISING STAR');
+assert.equal(getRankTitle(40, 'GOAL'), 'WEEKEND PLAYER');
+assert.equal(getRankTitle(20, 'GOAL'), 'KEEP PRACTISING');
+assert.equal(getRankTitle(80), 'STRIKER');
 assert.equal(getRankTitle(75, 'WIDE'), 'SO CLOSE');
 assert.equal(getRankTitle(19, 'MISS'), 'TRY AGAIN');
 

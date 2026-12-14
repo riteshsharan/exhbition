@@ -43,7 +43,7 @@ from pose_analyser import (
     PoseFrameMetrics,
     summarise_pose_sequence,
 )
-from scoring import PerformanceScorecard, compute_performance_scorecard
+from scoring import PerformanceScorecard, apply_miss_penalty, compute_performance_scorecard
 from session_state import PersonSeed
 
 
@@ -86,6 +86,10 @@ class PenaltyAnalysisReport:
                 "overall_prototype_index": (
                     "low confidence" if low_conf else self.scorecard.overall_score
                 ),
+                "raw_overall_score": (
+                    "low confidence" if low_conf else self.scorecard.raw_overall_score
+                ),
+                "miss_penalty_applied": self.scorecard.miss_penalty_applied,
                 "form_score": "low confidence" if low_conf else self.scorecard.form_score,
                 "technique_score": "low confidence" if low_conf else self.scorecard.technique_score,
                 "power_score": "low confidence" if low_conf else self.scorecard.power_score,
@@ -670,6 +674,7 @@ def analyse_penalty_video(
         ball_seed_frame_size=ball_seed.frame_size,
         ball_diameter_m=config.ball_diameter_m,
     )
+    scorecard = apply_miss_penalty(scorecard, goal_detection, config)
     stage_timings["scoring_sec"] = round(time.perf_counter() - t_score_start, 2)
 
     # ------------------------------------------------------------------

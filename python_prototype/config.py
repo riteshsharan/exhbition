@@ -81,6 +81,14 @@ class AnalyserConfig:
     provisional_ball_speed_ref_kmh: float = 95.0
     provisional_foot_speed_ref_kmh: float = 70.0
 
+    # Overall-only miss penalty (Form, Technique, Power and speeds are never reduced)
+    miss_penalty_factor_high: float = 0.5    # HIGH confidence NO_GOAL multiplier
+    miss_score_cap_high: int = 40            # HIGH confidence NO_GOAL max Overall
+    miss_penalty_factor_medium: float = 0.7  # MEDIUM confidence NO_GOAL multiplier
+    miss_score_cap_medium: int = 55          # MEDIUM confidence NO_GOAL max Overall
+    miss_penalty_factor_low: float = 1.0     # LOW confidence NO_GOAL multiplier (1.0 = no penalty)
+    miss_score_cap_low: int = 100            # LOW confidence NO_GOAL max Overall (100 = uncapped)
+
     def ensure_output_dir(self) -> Path:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         return self.output_dir
