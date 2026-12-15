@@ -13,11 +13,12 @@ Usage:
 """
 
 from dataclasses import dataclass, field
+from importlib import metadata as importlib_metadata
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 import argparse
+import re
 
-from camera_capture import get_free_disk_space_gb, parse_camera_source, test_camera_source
 from config import AnalyserConfig
 
 
@@ -37,6 +38,96 @@ class PreflightReport:
         return all(item.passed for item in self.items)
 
 
+def _requirements_pins_numpy_under_2(requirements_path: Path) -> bool:
+    """Return True if requirements.txt pins numpy to <2.0."""
+    if not requirements_path.is_file():
+        return False
+    for raw_line in requirements_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if re.match(r"^numpy\b", line, re.IGNORECASE) and re.search(r"<\s*2(\.0(\.0)?)?\b", line):
+            return True
+    return False
+
+
+def _get_installed_version(dist_name: str, module_name: str) -> Optional[str]:
+    """Read an installed package version via importlib.metadata without importing heavy modules."""
+    try:
+        return importlib_metadata.version(dist_name)
+    except importlib_metadata.PackageNotFoundError:
+        try:
+            mod = __import__(module_name)
+            return getattr(mod, "__version__", None)
+        except Exception:
+            return None
+
+
+def _parse_major_version(ver: Optional[str]) -> Optional[int]:
+    if not ver:
+        return None
+    m = re.match(r"^(\d+)", ver.strip())
+    return int(m.group(1)) if m else None
+
+
+def check_dependency_versions(
+    requirements_path: Optional[Path] = None,
+) -> Tuple[Dict[str, Optional[str]], List[PreflightItem]]:
+    """Print numpy, opencv-python, and ultralytics versions and warn on NumPy >= 2.0 mismatch."""
+    req_path = requirements_path or (Path(__file__).resolve().parent / "requirements.txt")
+    pins_np_lt2 = _requirements_pins_numpy_under_2(req_path)
+
+    packages = [
+        ("numpy", "numpy"),
+        ("opencv-python", "cv2"),
+        ("ultralytics", "ultralytics"),
+    ]
+    versions: Dict[str, Optional[str]] = {}
+    for dist_name, mod_name in packages:
+        versions[dist_name] = _get_installed_version(dist_name, mod_name)
+
+    ver_summary = ", ".join(
+        f"{name}={ver or 'not installed'}" for name, ver in versions.items()
+    )
+    print(f"[Startup Versions] {ver_summary}")
+
+    items: List[PreflightItem] = []
+    np_ver = versions["numpy"]
+    np_major = _parse_major_version(np_ver)
+    numpy_conflict = np_major is not None and np_major >= 2 and pins_np_lt2
+    if numpy_conflict:
+        warn_msg = (
+            f"WARNING: Installed numpy=={np_ver} (>= 2.0) conflicts with "
+            f"{req_path.name} pin (<2.0). Downgrade with: "
+            'pip install "numpy>=1.26.0,<2.0.0"'
+        )
+        print(warn_msg)
+        items.append(
+            PreflightItem(
+                name="Dependency versions",
+                passed=False,
+                detail=f"{ver_summary} | {warn_msg}",
+            )
+        )
+    else:
+        missing = [name for name, ver in versions.items() if ver is None]
+        if missing:
+            items.append(
+                PreflightItem(
+                    name="Dependency versions",
+                    passed=False,
+                    detail=f"{ver_summary} (missing: {', '.join(missing)})",
+                )
+            )
+        else:
+            items.append(
+                PreflightItem(
+                    name="Dependency versions",
+                    passed=True,
+                    detail=ver_summary,
+                )
+            )
+    return versions, items
+
+
 def run_preflight_checks(
     config: AnalyserConfig,
     camera_source: Optional[Union[int, str]] = None,
@@ -44,6 +135,10 @@ def run_preflight_checks(
 ) -> PreflightReport:
     """Run startup checks without downloading any models or crashing on missing devices."""
     items: List[PreflightItem] = []
+
+    # 0. Dependency version check (numpy, opencv-python, ultralytics)
+    _, dep_items = check_dependency_versions()
+    items.extend(dep_items)
 
     # 1. Local YOLOv8n-Pose weights exist (offline requirement)
     model_path = Path(config.pose_model_path)
@@ -69,6 +164,8 @@ def run_preflight_checks(
         )
 
     # 2. Free disk space check
+    from camera_capture import get_free_disk_space_gb, test_camera_source
+
     out_dir = config.ensure_output_dir()
     free_gb = get_free_disk_space_gb(out_dir)
     disk_ok = free_gb >= config.min_free_disk_gb
@@ -144,6 +241,8 @@ def main() -> int:
     parser.add_argument("--camera", type=str, default=None, help="Camera index (e.g. 0) or IP stream URL")
     parser.add_argument("--skip-camera", action="store_true", help="Skip camera open check")
     args = parser.parse_args()
+
+    from camera_capture import parse_camera_source
 
     cfg = AnalyserConfig()
     src = parse_camera_source(args.camera) if args.camera is not None else cfg.camera_source

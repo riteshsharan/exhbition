@@ -4,12 +4,26 @@ Runs offline with no camera, no GPU, and no YOLO weights:
     python -m unittest test_miss_penalty.py -v
 """
 
+import math
+import sys
 import unittest
 from typing import Dict, Optional
+from unittest import mock
 
+from analysis_types import (
+    BallAnalysisSummary,
+    BallFrameDetection,
+    GoalDetectionResult,
+    PoseAnalysisSummary,
+)
 from config import AnalyserConfig
-from goal_detector import GoalDetectionResult
-from scoring import PerformanceScorecard, apply_miss_penalty, is_result_unconfirmed
+from preflight import check_dependency_versions
+from scoring import (
+    PerformanceScorecard,
+    apply_miss_penalty,
+    compute_performance_scorecard,
+    is_result_unconfirmed,
+)
 
 
 def _make_scorecard(
@@ -224,6 +238,106 @@ class TestMissPenalty(unittest.TestCase):
         self.assertLessEqual(res_zero.overall_score, sc_zero.overall_score)
         self.assertGreaterEqual(res_zero.overall_score, 0)
         self._assert_components_unchanged(sc_zero, res_zero)
+
+    def test_scoring_is_standalone_without_cv2_pose_or_ultralytics(self) -> None:
+        for mod in ("cv2", "ultralytics", "pose_analyser"):
+            self.assertNotIn(mod, sys.modules)
+
+    def test_scoring_input_validation_nan_empty_zero_frames_and_bad_conf(self) -> None:
+        # 1. Zero-length frames / empty trajectories -> safe fallback, no crash
+        empty_pose = PoseAnalysisSummary(
+            frames={},
+            detected_frames=0,
+            total_processed_frames=0,
+            mean_torso_inclination_deg=None,
+            max_torso_inclination_deg=None,
+            impact_knee_min_deg=None,
+            impact_knee_max_deg=None,
+            plant_knee_mean_deg=None,
+            impact_foot_peak_speed_px_s=None,
+            impact_foot_angle_deg=None,
+            impact_foot_angle_frame=None,
+            plant_foot_total_shift_px=None,
+            impact_foot_total_travel_px=None,
+        )
+        empty_ball = BallAnalysisSummary(
+            detections={},
+            detected_frames=0,
+            total_processed_frames=0,
+            peak_speed_px_s=None,
+            peak_speed_frame=None,
+            mean_speed_px_s=None,
+            total_path_length_px=0.0,
+            used_real_timestamps=True,
+            in_flight_frames=0,
+        )
+        sc_empty = compute_performance_scorecard(empty_pose, empty_ball, self.config, calibration=None)
+        self.assertIsNone(sc_empty.overall_score)
+        self.assertTrue(sc_empty.low_confidence)
+        self.assertTrue(any("MISSED / no valid kick" in n for n in sc_empty.notes))
+
+        # 2. NaN/inf inputs + out-of-range detection confidence -> no crash
+        nan_pose = PoseAnalysisSummary(
+            frames={},
+            detected_frames=5,
+            total_processed_frames=10,
+            mean_torso_inclination_deg=math.nan,
+            max_torso_inclination_deg=math.nan,
+            impact_knee_min_deg=math.inf,
+            impact_knee_max_deg=-math.inf,
+            plant_knee_mean_deg=-math.inf,
+            impact_foot_peak_speed_px_s=math.nan,
+            impact_foot_angle_deg=math.nan,
+            impact_foot_angle_frame=None,
+            plant_foot_total_shift_px=None,
+            impact_foot_total_travel_px=None,
+        )
+        bad_conf_det = BallFrameDetection(
+            frame_index=1,
+            timestamp_sec=0.03,
+            bbox_xyxy=(0.0, 0.0, 10.0, 10.0),
+            center_xy=(5.0, 5.0),
+            confidence=1.5,
+            in_flight=True,
+        )
+        nan_ball = BallAnalysisSummary(
+            detections={1: bad_conf_det},
+            detected_frames=1,
+            total_processed_frames=10,
+            peak_speed_px_s=math.inf,
+            peak_speed_frame=1,
+            mean_speed_px_s=math.nan,
+            total_path_length_px=0.0,
+            used_real_timestamps=True,
+            in_flight_frames=1,
+            tracking_confidence="HIGH",
+        )
+        sc_nan = compute_performance_scorecard(
+            nan_pose,
+            nan_ball,
+            AnalyserConfig(score_impact_foot_angle=True),
+            calibration=None,
+        )
+        self.assertIsNone(sc_nan.form_score)
+        self.assertIsNone(sc_nan.technique_score)
+        self.assertIsNone(sc_nan.overall_score)
+        self.assertTrue(sc_nan.low_confidence)
+        self.assertTrue(any("MISSED / no valid kick" in n for n in sc_nan.notes))
+
+    def test_startup_version_check_warns_on_numpy_2(self) -> None:
+        fake_versions = {
+            "numpy": "2.1.0",
+            "opencv-python": "4.10.0.84",
+            "ultralytics": None,
+        }
+        with mock.patch("preflight._get_installed_version", side_effect=lambda p, m: fake_versions.get(p)):
+            with mock.patch("preflight._requirements_pins_numpy_under_2", return_value=True):
+                versions, items = check_dependency_versions()
+        self.assertEqual(versions["numpy"], "2.1.0")
+        self.assertEqual(len(items), 1)
+        self.assertFalse(items[0].passed)
+        self.assertIn("numpy==2.1.0", items[0].detail)
+        self.assertIn(">= 2.0", items[0].detail)
 
 
 if __name__ == "__main__":

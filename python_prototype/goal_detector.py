@@ -26,13 +26,13 @@ Design overview:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 import math
 
 import numpy as np
 
-from ball_detector import BallFrameDetection
+from analysis_types import BallFrameDetection, GoalDetectionResult, Point2D
 
 
 GOAL_MONOCULAR_LIMITATION = (
@@ -44,7 +44,25 @@ GOAL_MONOCULAR_LIMITATION = (
 )
 
 
-Point2D = Tuple[float, float]
+def _is_finite_num(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def _is_finite_pt(pt: object) -> bool:
+    return (
+        isinstance(pt, (tuple, list))
+        and len(pt) == 2
+        and _is_finite_num(pt[0])
+        and _is_finite_num(pt[1])
+    )
+
+
+def _is_valid_confidence(conf: object) -> bool:
+    return _is_finite_num(conf) and 0.0 <= float(conf) <= 1.0
 
 
 def _cross_2d(ux: float, uy: float, vx: float, vy: float) -> float:
@@ -213,12 +231,33 @@ class GoalCalibrationData:
     def validate(
         self, frame_w: Optional[int] = None, frame_h: Optional[int] = None
     ) -> Tuple[bool, str]:
-        w = int(frame_w or self.ref_frame_size[0])
-        h = int(frame_h or self.ref_frame_size[1])
+        raw_w = self.ref_frame_size[0] if frame_w is None else frame_w
+        raw_h = self.ref_frame_size[1] if frame_h is None else frame_h
+        if not (_is_finite_num(raw_w) and _is_finite_num(raw_h)):
+            return False, "Invalid frame dimensions (NaN/inf)."
+        w = int(raw_w)
+        h = int(raw_h)
         if w <= 0 or h <= 0:
-            return False, "Invalid reference frame dimensions."
+            return False, "Invalid reference frame dimensions (must be > 0)."
+
+        norm_pts = (
+            self.post1_bottom_norm,
+            self.post1_top_norm,
+            self.post2_bottom_norm,
+            self.post2_top_norm,
+        )
+        if not all(_is_finite_pt(pt) for pt in norm_pts):
+            return False, "Goalpost coordinates contain NaN or infinite values."
+
+        p1_mid_x = 0.5 * (self.post1_bottom_norm[0] + self.post1_top_norm[0])
+        p2_mid_x = 0.5 * (self.post2_bottom_norm[0] + self.post2_top_norm[0])
+        if p1_mid_x > p2_mid_x:
+            return False, "Invalid goal line: left post x is greater than right post x."
+
         quad = self.get_canonical_quad_px(w, h)
         lb, lt, rt, rb = quad
+        if lb[0] >= rb[0] or lt[0] >= rt[0]:
+            return False, "Invalid goal line: left post must be to the left of right post."
         h_left = _dist(lb, lt)
         h_right = _dist(rb, rt)
         w_bot = _dist(lb, rb)
@@ -232,8 +271,12 @@ class GoalCalibrationData:
             return False, "Selected goalpost boundaries cross or collapse; adjust corners to form a convex goal mouth."
         if _quad_area(quad) < 200.0:
             return False, "Calibrated goal area is too small."
-        if self.goal_height_m is not None and self.goal_height_m <= 0.0:
-            return False, "Optional goal height must be positive (> 0 m) when provided."
+        if self.goal_height_m is not None and (not _is_finite_num(self.goal_height_m) or self.goal_height_m <= 0.0):
+            return False, "Optional goal height must be finite and positive (> 0 m) when provided."
+        if self.post1_length_m is not None and (not _is_finite_num(self.post1_length_m) or self.post1_length_m <= 0.0):
+            return False, "Post 1 length must be finite and positive (> 0 m) when provided."
+        if self.post2_length_m is not None and (not _is_finite_num(self.post2_length_m) or self.post2_length_m <= 0.0):
+            return False, "Post 2 length must be finite and positive (> 0 m) when provided."
         return True, "Valid goal calibration."
 
     def build_homography_to_uv(
@@ -334,18 +377,34 @@ def build_goal_calibration_from_points(
     post2_length_m: Optional[float] = None,
 ) -> Tuple[Optional[GoalCalibrationData], str]:
     """Construct and validate GoalCalibrationData from 4 operator-clicked pixels."""
-    if frame_width <= 0 or frame_height <= 0:
+    if not (_is_finite_num(frame_width) and _is_finite_num(frame_height)) or frame_width <= 0 or frame_height <= 0:
         return None, "Invalid camera frame dimensions."
+
+    if not all(_is_finite_pt(pt) for pt in (post1_pt_a, post1_pt_b, post2_pt_a, post2_pt_b)):
+        return None, "Goalpost pixel coordinates contain NaN or infinite values."
 
     # Auto-orient each post so larger image y is bottom and smaller image y is top
     p1_bot, p1_top = (post1_pt_a, post1_pt_b) if post1_pt_a[1] >= post1_pt_b[1] else (post1_pt_b, post1_pt_a)
     p2_bot, p2_top = (post2_pt_a, post2_pt_b) if post2_pt_a[1] >= post2_pt_b[1] else (post2_pt_b, post2_pt_a)
 
-    p1_len = float(post1_length_m) if (post1_length_m is not None and float(post1_length_m) > 0.0) else None
-    p2_len = float(post2_length_m) if (post2_length_m is not None and float(post2_length_m) > 0.0) else None
+    p1_len = (
+        float(post1_length_m)
+        if (_is_finite_num(post1_length_m) and float(post1_length_m) > 0.0)
+        else None
+    )
+    p2_len = (
+        float(post2_length_m)
+        if (_is_finite_num(post2_length_m) and float(post2_length_m) > 0.0)
+        else None
+    )
 
-    if goal_height_m is not None and float(goal_height_m) <= 0.0:
-        return None, "Optional goal height must be greater than 0 m (or leave blank)."
+    # Canonicalise left post (post1) vs right post (post2) so post1 is always left of post2
+    if 0.5 * (p1_bot[0] + p1_top[0]) > 0.5 * (p2_bot[0] + p2_top[0]):
+        p1_bot, p1_top, p2_bot, p2_top = p2_bot, p2_top, p1_bot, p1_top
+        p1_len, p2_len = p2_len, p1_len
+
+    if goal_height_m is not None and (not _is_finite_num(goal_height_m) or float(goal_height_m) <= 0.0):
+        return None, "Optional goal height must be finite and greater than 0 m (or leave blank)."
     if goal_height_m is not None and float(goal_height_m) > 0.0:
         gh: Optional[float] = float(goal_height_m)
     elif p1_len is not None and p2_len is not None:
@@ -368,38 +427,6 @@ def build_goal_calibration_from_points(
     if not ok:
         return None, msg
     return cal, msg
-
-
-@dataclass
-class GoalDetectionResult:
-    status: str  # "GOAL", "NO_GOAL", "UNCERTAIN", "NOT_CALIBRATED"
-    reason: str
-    confidence: str  # "HIGH", "MEDIUM", "LOW", "N/A"
-    spot_label: Optional[str] = None
-    crossing_frame: Optional[int] = None
-    crossing_xy: Optional[Point2D] = None
-    crossing_uv: Optional[Point2D] = None
-    entry_mode: Optional[str] = None
-    limitations: List[str] = field(default_factory=list)
-    diagnostics: Dict[str, object] = field(default_factory=dict)
-
-    def to_display_dict(self) -> Dict[str, object]:
-        return {
-            "status": self.status,
-            "reason": self.reason,
-            "confidence": self.confidence,
-            "spot_label": self.spot_label,
-            "crossing_frame": self.crossing_frame,
-            "crossing_xy": [round(self.crossing_xy[0], 1), round(self.crossing_xy[1], 1)]
-            if self.crossing_xy is not None
-            else None,
-            "crossing_uv": [round(self.crossing_uv[0], 3), round(self.crossing_uv[1], 3)]
-            if self.crossing_uv is not None
-            else None,
-            "entry_mode": self.entry_mode,
-            "limitations": list(self.limitations),
-            "diagnostics": dict(self.diagnostics),
-        }
 
 
 def _describe_goal_spot(u: float, v: float) -> str:
@@ -491,6 +518,15 @@ def detect_goal_crossing(
     ball_diameter_m: float = 0.22,
 ) -> GoalDetectionResult:
     """Evaluate whether a tracked football crossed into the perspective-calibrated goal."""
+    if not (_is_finite_num(frame_width) and _is_finite_num(frame_height)) or frame_width <= 0 or frame_height <= 0:
+        return GoalDetectionResult(
+            status="NO_GOAL",
+            reason="MISSED / no valid kick: zero-length frame dimensions.",
+            confidence="LOW",
+            limitations=[GOAL_MONOCULAR_LIMITATION],
+            diagnostics={"in_flight_frames": 0, "invalid_input": "zero_frame_dimensions"},
+        )
+
     if goal_cal is None:
         return GoalDetectionResult(
             status="NOT_CALIBRATED",
@@ -502,21 +538,30 @@ def detect_goal_crossing(
     ok, val_msg = goal_cal.validate(frame_width, frame_height)
     if not ok:
         return GoalDetectionResult(
-            status="NOT_CALIBRATED",
-            reason=f"Goal calibration invalid: {val_msg}",
-            confidence="N/A",
+            status="NO_GOAL",
+            reason=f"MISSED / no valid kick: {val_msg}",
+            confidence="LOW",
             limitations=[GOAL_MONOCULAR_LIMITATION],
+            diagnostics={"in_flight_frames": 0, "invalid_input": "invalid_goal_calibration"},
         )
 
     h_to_uv = goal_cal.build_homography_to_uv(frame_width, frame_height)
     h_to_px = goal_cal.build_uv_to_px_homography(frame_width, frame_height)
     if h_to_uv is None or h_to_px is None:
         return GoalDetectionResult(
-            status="NOT_CALIBRATED",
-            reason="Failed to compute perspective homography for goalposts.",
-            confidence="N/A",
+            status="NO_GOAL",
+            reason="MISSED / no valid kick: failed to compute perspective homography for goalposts.",
+            confidence="LOW",
             limitations=[GOAL_MONOCULAR_LIMITATION],
+            diagnostics={"in_flight_frames": 0, "invalid_input": "homography_failed"},
         )
+
+    if not _is_finite_num(ball_diameter_m) or float(ball_diameter_m) <= 0.0:
+        ball_diameter_m = 0.22
+    if ball_seed_radius_px is not None and (not _is_finite_num(ball_seed_radius_px) or float(ball_seed_radius_px) <= 0.0):
+        ball_seed_radius_px = None
+    if ball_seed_xy is not None and not _is_finite_pt(ball_seed_xy):
+        ball_seed_xy = None
 
     quad = goal_cal.get_canonical_quad_px(frame_width, frame_height)
     left_bot, _, _, right_bot = quad
@@ -533,15 +578,51 @@ def detect_goal_crossing(
             "spatial resolution near the smaller far post is lower."
         )
 
-    valid_dets = [d for d in sorted(detections, key=lambda x: x.frame_index) if not d.rejected_outlier]
-    flight_dets = [d for d in valid_dets if d.in_flight]
-    if not flight_dets:
+    if not detections:
         return GoalDetectionResult(
             status="NO_GOAL",
-            reason="No kick launch / in-flight ball movement detected.",
+            reason="MISSED / no valid kick: empty trajectory.",
             confidence="MEDIUM",
             limitations=limitations,
             diagnostics={"in_flight_frames": 0},
+        )
+
+    valid_dets: List[BallFrameDetection] = []
+    invalid_dropped = 0
+    for d in sorted(detections, key=lambda x: x.frame_index):
+        if d.rejected_outlier:
+            continue
+        bbox_ok = (
+            isinstance(d.bbox_xyxy, (tuple, list))
+            and len(d.bbox_xyxy) == 4
+            and all(_is_finite_num(v) for v in d.bbox_xyxy)
+        )
+        if not (
+            _is_finite_pt(d.center_xy)
+            and _is_finite_num(d.timestamp_sec)
+            and bbox_ok
+            and _is_valid_confidence(d.confidence)
+        ):
+            invalid_dropped += 1
+            continue
+        valid_dets.append(d)
+
+    flight_dets = [d for d in valid_dets if d.in_flight]
+    if not flight_dets:
+        reason = (
+            "MISSED / no valid kick: no valid in-flight ball movement detected."
+            if invalid_dropped > 0
+            else "MISSED / no valid kick: No kick launch / in-flight ball movement detected."
+        )
+        diag: Dict[str, object] = {"in_flight_frames": 0}
+        if invalid_dropped > 0:
+            diag["invalid_detections_dropped"] = invalid_dropped
+        return GoalDetectionResult(
+            status="NO_GOAL",
+            reason=reason,
+            confidence="LOW" if invalid_dropped > 0 else "MEDIUM",
+            limitations=limitations,
+            diagnostics=diag,
         )
 
     # Prepend last pre-launch stationary detection if available so the initial crossing isn't skipped

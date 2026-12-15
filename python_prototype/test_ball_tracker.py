@@ -10,11 +10,13 @@ Covers:
 """
 
 import math
+import sys
 import unittest
 
 import cv2
 import numpy as np
 
+from analysis_types import PoseFrameMetrics
 from ball_detector import BallFrameDetection, compute_ball_kinematics
 from ball_tracker import (
     ClickedBallTracker,
@@ -22,7 +24,6 @@ from ball_tracker import (
     filter_foot_overlap_detections,
 )
 from config import COCO_KEYPOINTS
-from pose_analyser import PoseFrameMetrics
 
 W, H, FPS = 1280, 720, 30
 
@@ -151,6 +152,9 @@ class TestClickedBallTracker(unittest.TestCase):
         frames = _make_clip("white")
         seed, _ = create_ball_seed(frames[0], (-5, 10))
         self.assertIsNone(seed)
+
+    def test_no_ultralytics_dependency(self):
+        self.assertNotIn("ultralytics", sys.modules)
 
 
 if __name__ == "__main__":

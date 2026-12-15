@@ -718,6 +718,7 @@ export const AnalyserWorkspace: React.FC = () => {
     }
     setCameraError(null);
     setAnalysisError(null);
+    setReport(null);
     setFrameFrozen(false);
     recordedChunksRef.current = [];
 
@@ -789,6 +790,7 @@ export const AnalyserWorkspace: React.FC = () => {
       return;
     }
 
+    setReport(null);
     setIsAnalysing(true);
     setAnalysisError(null);
     setAnalysisProgress({
@@ -1737,7 +1739,7 @@ export const AnalyserWorkspace: React.FC = () => {
                       </p>
                     </div>
 
-                    {/* Main Score + Sub-scores directly underneath */}
+                    {/* Main Score + Result, Power & Placement sub-scores */}
                     <div className="text-right">
                       <div className="flex items-baseline justify-end gap-1.5">
                         <span className="text-4xl font-mono font-bold tabular-nums text-slate-900">

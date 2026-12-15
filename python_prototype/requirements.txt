@@ -1,10 +1,12 @@
-# Penalty Kick Analyser — Beta Prototype Dependencies
+# Penalty Kick Analyser — Dependencies
 # Target hardware: Windows 11, Intel Core i3-1215U (6C/8T), 8 GB RAM, CPU-only
 #
-# Install CPU-only PyTorch first (saves ~1.5 GB RAM/disk over CUDA builds):
-#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-# Then install this file:
-#   pip install -r requirements.txt
+# 1. Install CPU-only PyTorch first (saves ~1.5 GB RAM/disk over CUDA builds):
+#      pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+# 2. Then install these requirements:
+#      pip install -r requirements.txt
+# 3. Run the Gradio booth UI:
+#      python app.py
 
 ultralytics>=8.2.0,<9.0.0
 opencv-python>=4.9.0,<5.0.0
@@ -12,5 +14,5 @@ numpy>=1.26.0,<2.0.0
 gradio>=4.40.0,<6.0.0
 psutil>=5.9.8
 
-# Optional Stage 8 CPU Optimisation (uncomment only when benchmarking OpenVINO):
+# Optional CPU Optimisation (uncomment only when benchmarking OpenVINO):
 # openvino>=2024.2.0

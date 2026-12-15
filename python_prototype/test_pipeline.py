@@ -4,11 +4,15 @@ Runs completely offline with no camera, no GPU, and no YOLO model weights loaded
     python -m unittest test_pipeline.py -v
 """
 
+import math
 import os
+import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 import numpy as np
 
 from ball_detector import (
@@ -25,16 +29,77 @@ from calibration import (
 )
 from camera_capture import cleanup_old_sessions
 from config import AnalyserConfig, COCO_KEYPOINTS
+from goal_detector import (
+    GoalCalibrationData,
+    build_goal_calibration_from_points,
+    detect_goal_crossing,
+)
 from pose_analyser import (
+    AsyncPoseWorker,
+    PoseAnalyser,
     PoseFrameMetrics,
+    _SHARED_ANALYSERS,
     apply_median_keypoint_smoothing,
     calculate_impact_foot_angle_deg,
     calculate_three_point_angle,
     calculate_torso_inclination_deg,
+    draw_pose_skeleton,
+    get_shared_pose_analyser,
+    load_yolo_pose_model,
     select_kicker_index,
     summarise_pose_sequence,
 )
 from scoring import compute_performance_scorecard
+
+
+class _FakeTensor:
+    """Minimal tensor stub returning numpy arrays via .cpu().numpy()."""
+
+    def __init__(self, arr: np.ndarray):
+        self._arr = np.asarray(arr, dtype=np.float64)
+
+    def cpu(self):
+        return self
+
+    def numpy(self) -> np.ndarray:
+        return self._arr
+
+
+class _FakeKeypoints:
+    def __init__(self, xy: np.ndarray, conf: np.ndarray):
+        self.xy = _FakeTensor(xy)
+        self.conf = _FakeTensor(conf)
+        self._n = len(xy)
+
+    def __len__(self) -> int:
+        return self._n
+
+
+class _FakeBoxes:
+    def __init__(self, xyxy: np.ndarray):
+        self.xyxy = _FakeTensor(xyxy)
+        self._n = len(xyxy)
+
+    def __len__(self) -> int:
+        return self._n
+
+
+class _MockYoloPoseModel:
+    """Drop-in mock for ultralytics.YOLO so PoseAnalyser tests run without ultralytics."""
+
+    def __init__(self, xy: np.ndarray, conf: np.ndarray, boxes: np.ndarray):
+        self.xy = xy
+        self.conf = conf
+        self.boxes = boxes
+        self.calls = []
+
+    def predict(self, source, imgsz=320, verbose=False, device="cpu", conf=0.25):
+        self.calls.append({"imgsz": imgsz, "device": device, "conf": conf})
+        res = types.SimpleNamespace(
+            keypoints=_FakeKeypoints(self.xy, self.conf),
+            boxes=_FakeBoxes(self.boxes),
+        )
+        return [res]
 
 
 def _make_pose_frame(
@@ -224,6 +289,110 @@ class TestPenaltyPipeline(unittest.TestCase):
         )
         chosen = select_kicker_index(xy_all, conf_all, boxes, ball_seed_xy=(640.0, 520.0), conf_threshold=0.5)
         self.assertEqual(chosen, 1)
+
+    def test_pose_analyser_with_mock_model_without_ultralytics(self):
+        xy = np.zeros((1, 17, 2), dtype=np.float64)
+        conf = np.full((1, 17), 0.9, dtype=np.float64)
+        xy[0, COCO_KEYPOINTS["left_shoulder"]] = [300.0, 200.0]
+        xy[0, COCO_KEYPOINTS["right_shoulder"]] = [350.0, 200.0]
+        xy[0, COCO_KEYPOINTS["left_hip"]] = [305.0, 340.0]
+        xy[0, COCO_KEYPOINTS["right_hip"]] = [345.0, 340.0]
+        xy[0, COCO_KEYPOINTS["left_knee"]] = [300.0, 460.0]
+        xy[0, COCO_KEYPOINTS["right_knee"]] = [355.0, 460.0]
+        xy[0, COCO_KEYPOINTS["left_ankle"]] = [300.0, 560.0]
+        xy[0, COCO_KEYPOINTS["right_ankle"]] = [360.0, 580.0]
+        boxes = np.array([[270.0, 160.0, 390.0, 600.0]], dtype=np.float64)
+
+        mock_model = _MockYoloPoseModel(xy, conf, boxes)
+        with mock.patch.dict(sys.modules, {"ultralytics": None}):
+            analyser = PoseAnalyser(model_path="unused.pt", imgsz=320, model=mock_model)
+            dummy_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+            metrics = analyser.detect_frame(dummy_frame, frame_index=5, timestamp_sec=0.16)
+
+        self.assertIsNotNone(metrics)
+        self.assertEqual(metrics.frame_index, 5)
+        self.assertEqual(mock_model.calls[0]["imgsz"], 320)
+
+        with mock.patch.dict(sys.modules, {"ultralytics": None}):
+            with self.assertRaises(ImportError) as ctx:
+                load_yolo_pose_model("yolov8n-pose.pt")
+        self.assertIn("ultralytics", str(ctx.exception))
+
+    def test_shared_pose_analyser_loads_once_and_reuses_instance(self):
+        _SHARED_ANALYSERS.clear()
+        xy = np.full((1, 17, 2), 200.0, dtype=np.float64)
+        conf = np.full((1, 17), 0.9, dtype=np.float64)
+        boxes = np.array([[150.0, 150.0, 250.0, 350.0]], dtype=np.float64)
+        fake_model = _MockYoloPoseModel(xy, conf, boxes)
+        with mock.patch("pose_analyser.load_yolo_pose_model", return_value=fake_model) as loader:
+            a1 = get_shared_pose_analyser("yolov8n-pose.pt", imgsz=320, device="cpu")
+            a2 = get_shared_pose_analyser("yolov8n-pose.pt", imgsz=320, device="cpu")
+        self.assertIs(a1, a2)
+        self.assertEqual(loader.call_count, 1)
+        _SHARED_ANALYSERS.clear()
+
+    def test_async_pose_worker_decoupled_no_person_and_missing_ultralytics(self):
+        _SHARED_ANALYSERS.clear()
+        with mock.patch.dict(sys.modules, {"ultralytics": None}):
+            worker_missing = AsyncPoseWorker(model_path="yolov8n-pose.pt", imgsz=320, frame_stride=2)
+        self.assertFalse(worker_missing.is_ready)
+        self.assertIn("Pose unavailable", worker_missing.status_message)
+        self.assertIsNone(worker_missing.get_latest_pose())
+        worker_missing.stop()
+
+        class _EmptyYoloModel:
+            def predict(self, source, imgsz=320, verbose=False, device="cpu"):
+                return [types.SimpleNamespace(keypoints=None, boxes=None)]
+
+        empty_analyser = PoseAnalyser(model_path="unused.pt", imgsz=320, model=_EmptyYoloModel())
+        worker = AsyncPoseWorker(analyser=empty_analyser, imgsz=320, frame_stride=2)
+        try:
+            frame = np.zeros((240, 320, 3), dtype=np.uint8)
+            self.assertTrue(worker.submit(frame, 1, 0.0))
+            self.assertFalse(worker.submit(frame, 2, 0.03))
+            self.assertTrue(worker.submit(frame, 3, 0.06))
+            deadline = time.perf_counter() + 2.0
+            while worker.processed_frames == 0 and time.perf_counter() < deadline:
+                time.sleep(0.01)
+            self.assertGreaterEqual(worker.processed_frames, 1)
+            self.assertIsNone(worker.get_latest_pose())
+            out = draw_pose_skeleton(frame, None)
+            self.assertEqual(out.shape, frame.shape)
+        finally:
+            worker.stop()
+
+    def test_goal_detector_input_validation_no_crash(self):
+        # 1. Zero-length frames -> safe MISSED / no valid kick fallback
+        valid_cal, _ = build_goal_calibration_from_points(
+            (880.0, 280.0), (880.0, 540.0), (1120.0, 310.0), (1120.0, 510.0), 1280, 720
+        )
+        self.assertIsNotNone(valid_cal)
+        res_zero = detect_goal_crossing([], valid_cal, frame_width=0, frame_height=0)
+        self.assertEqual(res_zero.status, "NO_GOAL")
+        self.assertIn("MISSED / no valid kick", res_zero.reason)
+
+        # 2. Inverted goal line (left > right) constructed directly
+        inverted_cal = GoalCalibrationData(
+            post1_bottom_norm=(1120.0 / 1280.0, 510.0 / 720.0),
+            post1_top_norm=(1120.0 / 1280.0, 310.0 / 720.0),
+            post2_bottom_norm=(880.0 / 1280.0, 540.0 / 720.0),
+            post2_top_norm=(880.0 / 1280.0, 280.0 / 720.0),
+            ref_frame_size=(1280, 720),
+        )
+        res_inv = detect_goal_crossing([], inverted_cal, frame_width=1280, frame_height=720)
+        self.assertEqual(res_inv.status, "NO_GOAL")
+        self.assertIn("MISSED / no valid kick", res_inv.reason)
+
+        # 3. Empty trajectory, NaN/inf coords, and confidence outside 0-1
+        bad_dets = [
+            BallFrameDetection(0, 0.0, (0, 0, 10, 10), (math.nan, 400.0), 0.9, in_flight=True),
+            BallFrameDetection(1, 0.03, (0, 0, 10, 10), (900.0, math.inf), 0.9, in_flight=True),
+            BallFrameDetection(2, 0.06, (0, 0, 10, 10), (950.0, 420.0), 1.5, in_flight=True),
+            BallFrameDetection(3, 0.09, (0, 0, 10, 10), (980.0, 420.0), -0.2, in_flight=True),
+        ]
+        res_bad = detect_goal_crossing(bad_dets, valid_cal, frame_width=1280, frame_height=720)
+        self.assertEqual(res_bad.status, "NO_GOAL")
+        self.assertIn("MISSED / no valid kick", res_bad.reason)
 
     def test_median_smoothing_fixed_impact_leg_at_launch_and_kick_subwindow(self):
         # 7 frames around launch at frame 4 (t = 1.00 s):

@@ -17,57 +17,19 @@ Key safeguards (including Operator Decision D3):
   as ball speed.
 """
 
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import math
+import threading
 
 import numpy as np
-from ultralytics import YOLO
 
-from ball_detector import smooth_trajectory_speeds
-from config import COCO_KEYPOINTS
-
-
-IMPACT_FOOT_ANGLE_NOTE = (
-    "Impact Foot Angle is measured from the knee-to-ankle vector relative to horizontal ground "
-    "(0 deg = horizontal, 90 deg = pointing down). COCO-17 has no toe keypoint, so this is a "
-    "shank-angle proxy, not true foot flexion."
+from analysis_types import (
+    IMPACT_FOOT_ANGLE_NOTE,
+    PoseAnalysisSummary,
+    PoseFrameMetrics,
 )
-
-
-@dataclass
-class PoseFrameMetrics:
-    frame_index: int
-    timestamp_sec: float
-    keypoints_xy: np.ndarray  # shape (17, 2)
-    keypoints_conf: np.ndarray  # shape (17,)
-    torso_inclination_deg: Optional[float]
-    _left_knee_angle_deg: Optional[float]
-    _right_knee_angle_deg: Optional[float]
-    _left_ankle_speed_px_s: Optional[float] = None
-    _right_ankle_speed_px_s: Optional[float] = None
-
-
-@dataclass
-class PoseAnalysisSummary:
-    frames: Dict[int, PoseFrameMetrics]
-    detected_frames: int
-    total_processed_frames: int
-    mean_torso_inclination_deg: Optional[float]
-    max_torso_inclination_deg: Optional[float]
-    impact_knee_min_deg: Optional[float]
-    impact_knee_max_deg: Optional[float]
-    plant_knee_mean_deg: Optional[float]
-    impact_foot_peak_speed_px_s: Optional[float]
-    impact_foot_angle_deg: Optional[float]
-    impact_foot_angle_frame: Optional[int]
-    plant_foot_total_shift_px: Optional[float]
-    impact_foot_total_travel_px: Optional[float]
-    metrics_window_frames: int = 0
-    impact_leg_method: str = "launch_proximity"
-    # Internal COCO slot ("left" / "right" / None) used ONLY to highlight skeleton edges;
-    # NEVER displayed in UI, JSON reports, or scoring logic.
-    _impact_leg_slot: Optional[str] = None
+from ball_detector import smooth_trajectory_speeds
+from config import COCO_KEYPOINTS, SKELETON_EDGES
 
 
 def calculate_three_point_angle(
@@ -238,6 +200,25 @@ def select_kicker_index(
     return int(np.argmax(np.mean(conf_all, axis=1)))
 
 
+def load_yolo_pose_model(model_path: str) -> Any:
+    """Lazily import ultralytics and load the YOLOv8 pose model with friendly errors."""
+    try:
+        from ultralytics import YOLO
+    except ImportError as exc:
+        raise ImportError(
+            "ultralytics is required for pose estimation but is not installed. "
+            "Install it with: pip install 'ultralytics>=8.2.0,<9.0.0'"
+        ) from exc
+    try:
+        return YOLO(model_path)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Could not load pose model '{model_path}' ({exc}). "
+            "Make sure yolov8n-pose.pt is downloaded (connect once to the internet "
+            "or place yolov8n-pose.pt in this folder)."
+        ) from exc
+
+
 class PoseAnalyser:
     """Single-player YOLOv8n-Pose detector and 2D joint measurement extractor."""
 
@@ -245,10 +226,11 @@ class PoseAnalyser:
         self,
         model_path: str = "yolov8n-pose.pt",
         conf_threshold: float = 0.50,
-        imgsz: int = 480,
+        imgsz: int = 320,
         device: str = "cpu",
+        model: Optional[Any] = None,
     ) -> None:
-        self.model = YOLO(model_path)
+        self.model = model if model is not None else load_yolo_pose_model(model_path)
         self.conf_threshold = conf_threshold
         self.imgsz = imgsz
         self.device = device
@@ -304,6 +286,205 @@ class PoseAnalyser:
             _left_knee_angle_deg=_safe_knee_angle(xy, conf, "left", self.conf_threshold),
             _right_knee_angle_deg=_safe_knee_angle(xy, conf, "right", self.conf_threshold),
         )
+
+
+_SHARED_ANALYSER_LOCK = threading.Lock()
+_SHARED_ANALYSERS: Dict[Tuple[str, int, str], PoseAnalyser] = {}
+
+
+def get_shared_pose_analyser(
+    model_path: str = "yolov8n-pose.pt",
+    conf_threshold: float = 0.50,
+    imgsz: int = 320,
+    device: str = "cpu",
+) -> PoseAnalyser:
+    """Load YOLOv8n-pose once and reuse the cached PoseAnalyser across frames and kicks."""
+    key = (str(model_path), int(imgsz), str(device))
+    with _SHARED_ANALYSER_LOCK:
+        analyser = _SHARED_ANALYSERS.get(key)
+        if analyser is None:
+            analyser = PoseAnalyser(
+                model_path=model_path,
+                conf_threshold=conf_threshold,
+                imgsz=imgsz,
+                device=device,
+            )
+            _SHARED_ANALYSERS[key] = analyser
+        else:
+            analyser.conf_threshold = conf_threshold
+        return analyser
+
+
+def draw_pose_skeleton(
+    frame_bgr: np.ndarray,
+    pose_frame: Optional[PoseFrameMetrics],
+    conf_threshold: float = 0.50,
+) -> np.ndarray:
+    """Draw the 17-keypoint COCO pose skeleton on a BGR frame (no-op if no person detected)."""
+    if pose_frame is None or frame_bgr is None:
+        return frame_bgr
+    try:
+        import cv2
+    except ImportError:
+        return frame_bgr
+
+    xy = pose_frame.keypoints_xy
+    conf = pose_frame.keypoints_conf
+    if xy is None or conf is None or len(xy) < 17 or len(conf) < 17:
+        return frame_bgr
+
+    leg_edges = {(11, 13), (13, 15), (12, 14), (14, 16)}
+    for a, b in SKELETON_EDGES:
+        if conf[a] >= conf_threshold and conf[b] >= conf_threshold:
+            pt_a = (int(round(float(xy[a][0]))), int(round(float(xy[a][1]))))
+            pt_b = (int(round(float(xy[b][0]))), int(round(float(xy[b][1]))))
+            color = (0, 195, 255) if (a, b) in leg_edges else (235, 240, 245)
+            thickness = 3 if (a, b) in leg_edges else 2
+            cv2.line(frame_bgr, pt_a, pt_b, color, thickness, cv2.LINE_AA)
+
+    for idx in range(5, 17):
+        if conf[idx] >= conf_threshold:
+            pt = (int(round(float(xy[idx][0]))), int(round(float(xy[idx][1]))))
+            dot_col = (0, 165, 255) if idx in (13, 14, 15, 16) else (255, 255, 255)
+            cv2.circle(frame_bgr, pt, 4, dot_col, -1, cv2.LINE_AA)
+    return frame_bgr
+
+
+class AsyncPoseWorker:
+    """Decoupled background YOLOv8n-pose worker for CPU-only live camera feeds.
+
+    - Loads `yolov8n-pose.pt` ONCE at startup (lazy ultralytics import) and reuses it.
+    - Single-slot "latest frame only" handoff: if CPU inference is still running,
+      newer frames replace the pending slot so capture never blocks and no frame
+      backlog ever builds up.
+    - Runs on every Nth frame (`frame_stride`) at small `imgsz` (default 320).
+    - Fails gracefully if ultralytics/weights are missing or if no person is visible.
+    """
+
+    def __init__(
+        self,
+        model_path: str = "yolov8n-pose.pt",
+        conf_threshold: float = 0.50,
+        imgsz: int = 320,
+        device: str = "cpu",
+        frame_stride: int = 3,
+        analyser: Optional[PoseAnalyser] = None,
+    ) -> None:
+        self.model_path = str(model_path)
+        self.conf_threshold = float(conf_threshold)
+        self.imgsz = max(160, int(imgsz))
+        self.device = str(device)
+        self.frame_stride = max(1, int(frame_stride))
+
+        self._analyser: Optional[PoseAnalyser] = None
+        self.is_ready: bool = False
+        self.status_message: str = "Pose model not loaded."
+
+        if analyser is not None:
+            self._analyser = analyser
+            self.is_ready = True
+            self.status_message = (
+                f"YOLOv8n-pose ready (imgsz={self.imgsz}, every {self.frame_stride} frames, CPU)."
+            )
+        else:
+            try:
+                self._analyser = get_shared_pose_analyser(
+                    model_path=self.model_path,
+                    conf_threshold=self.conf_threshold,
+                    imgsz=self.imgsz,
+                    device=self.device,
+                )
+                self.is_ready = True
+                self.status_message = (
+                    f"YOLOv8n-pose ready (imgsz={self.imgsz}, every {self.frame_stride} frames, CPU)."
+                )
+            except Exception as exc:
+                self._analyser = None
+                self.is_ready = False
+                self.status_message = (
+                    f"Pose unavailable (ball & goal tracking still active): {exc}"
+                )
+
+        self._lock = threading.Lock()
+        self._has_work = threading.Event()
+        self._stop_event = threading.Event()
+        self._pending: Optional[Tuple[np.ndarray, int, float, Optional[Tuple[float, float]]]] = None
+        self._latest_pose: Optional[PoseFrameMetrics] = None
+        self._submit_count: int = 0
+        self._processed_count: int = 0
+        self._thread: Optional[threading.Thread] = None
+
+        if self.is_ready:
+            self._thread = threading.Thread(target=self._worker_loop, daemon=True)
+            self._thread.start()
+
+    def submit(
+        self,
+        frame_bgr: Optional[np.ndarray],
+        frame_index: int,
+        timestamp_sec: float,
+        ball_seed_xy: Optional[Tuple[float, float]] = None,
+    ) -> bool:
+        """Queue the latest frame non-blockingly; returns True if accepted for inference."""
+        if not self.is_ready or frame_bgr is None or self._stop_event.is_set():
+            return False
+        self._submit_count += 1
+        if (self._submit_count - 1) % self.frame_stride != 0:
+            return False
+        with self._lock:
+            # Overwrite any unprocessed older frame so lag/backlog can never accumulate
+            self._pending = (frame_bgr.copy(), int(frame_index), float(timestamp_sec), ball_seed_xy)
+            self._has_work.set()
+        return True
+
+    def get_latest_pose(self) -> Optional[PoseFrameMetrics]:
+        """Return the most recent detected kicker pose (or None if no person was detected)."""
+        with self._lock:
+            return self._latest_pose
+
+    def clear_latest_pose(self) -> None:
+        with self._lock:
+            self._latest_pose = None
+            self._pending = None
+
+    @property
+    def processed_frames(self) -> int:
+        with self._lock:
+            return self._processed_count
+
+    def stop(self) -> None:
+        """Stop the background inference thread cleanly."""
+        self._stop_event.set()
+        self._has_work.set()
+        thread = self._thread
+        self._thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+
+    def _worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self._has_work.wait(timeout=0.1)
+            if self._stop_event.is_set():
+                break
+            with self._lock:
+                job = self._pending
+                self._pending = None
+                self._has_work.clear()
+            if job is None or self._analyser is None:
+                continue
+            frame_bgr, frame_idx, ts_sec, ball_xy = job
+            try:
+                pose = self._analyser.detect_frame(
+                    frame_bgr,
+                    frame_index=frame_idx,
+                    timestamp_sec=ts_sec,
+                    ball_seed_xy=ball_xy,
+                )
+            except Exception:
+                pose = None
+            with self._lock:
+                self._latest_pose = pose
+                self._processed_count += 1
 
 
 def apply_median_keypoint_smoothing(
