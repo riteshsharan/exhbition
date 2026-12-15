@@ -116,12 +116,11 @@ CONFIG = {
 
     # --- Goal-Line Geometry & Crossing Detection ---
     "DEFAULT_GOAL_WIDTH_M": 2.0,       # Real distance in metres between the two posts (--goal-width)
-    "FORCE_TWO_POST_MODE": True,       # Always treat the two clicks as left post -> right post (no OVER)
     "GOAL_LEFT_CORNER_MAX_T": 0.30,    # Crossing t <= 0.30 -> Left corner
     "GOAL_RIGHT_CORNER_MIN_T": 0.70,   # Crossing t >= 0.70 -> Right corner
-    "OPENING_T_TOLERANCE": 0.04,       # Small tolerance at post ends A and B
-    "GOAL_LINE_AREA_PX": 65.0,         # Proximity to x=0 line treated as WIDE on timeout
-    "NET_OCCLUSION_DIST_PX": 80.0,     # Ball lost approaching opening -> probable crossing
+    "POST_MIN_BOX_PX": 8,              # Minimum drag-box width/height (px) for each post/cone
+    "GOAL_LINE_AREA_HEIGHT_FRAC": 0.25,# Proximity to goal plane (in gap heights) treated as WIDE on timeout
+    "NET_OCCLUSION_HEIGHT_FRAC": 0.25, # Ball lost approaching gap (in gap heights) -> probable GOAL
 
     # --- Simple 0-100 Score Weights & Thresholds (tune freely) ---
     # 1) Outcome sub-score (0..100)
@@ -1449,76 +1448,147 @@ def cross_2d(ux: float, uy: float, vx: float, vy: float) -> float:
     return ux * vy - uy * vx
 
 
-def segment_intersects_segment_cross(
+def segment_intersects_rect(
     p1: Tuple[float, float],
     p2: Tuple[float, float],
-    a: Tuple[float, float],
-    b: Tuple[float, float],
+    x_min: float,
+    x_max: float,
+    y_min: float,
+    y_max: float,
 ) -> Tuple[bool, Optional[Tuple[float, float]], Optional[float]]:
     """
-    Pure 2D cross-product segment intersection between P1-P2 and A-B.
-    Handles fast jumps where P1 and P2 are on opposite sides of A-B without
-    requiring any sample to lie exactly on the line.
-    Returns (intersects, intersection_xy, t_along_AB).
+    Liang-Barsky segment-vs-axis-aligned-quad intersection for P1->P2.
+    Returns (intersects, entry_xy, s_enter) where s_enter in [0, 1] is the earliest
+    parameter along P1->P2 inside [x_min, x_max] x [y_min, y_max].
     """
-    p_dx, p_dy = p2[0] - p1[0], p2[1] - p1[1]
-    ab_dx, ab_dy = b[0] - a[0], b[1] - a[1]
-
-    denom = cross_2d(p_dx, p_dy, ab_dx, ab_dy)
-    if abs(denom) <= 1e-9:
-        return False, None, None  # Parallel / collinear
-
-    ap_x, ap_y = a[0] - p1[0], a[1] - p1[1]
-    u = cross_2d(ap_x, ap_y, ab_dx, ab_dy) / denom
-    t = cross_2d(ap_x, ap_y, p_dx, p_dy) / denom
-
-    if 0.0 <= u <= 1.0 and 0.0 <= t <= 1.0:
-        ix = p1[0] + u * p_dx
-        iy = p1[1] + u * p_dy
-        return True, (ix, iy), t
+    dx = p2[0] - p1[0]
+    dy = p2[1] - p1[1]
+    s_min = 0.0
+    s_max = 1.0
+    for p, q in (
+        (-dx, p1[0] - x_min),
+        (dx, x_max - p1[0]),
+        (-dy, p1[1] - y_min),
+        (dy, y_max - p1[1]),
+    ):
+        if abs(p) <= 1e-12:
+            if q < 0.0:
+                return False, None, None
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > s_min:
+                    s_min = r
+            else:
+                if r < s_max:
+                    s_max = r
+            if s_min > s_max:
+                return False, None, None
+    if 0.0 <= s_min <= s_max <= 1.0:
+        return True, (p1[0] + s_min * dx, p1[1] + s_min * dy), s_min
     return False, None, None
 
 
 class GoalLineDetector:
     """
-    Uses the operator's two goal-post clicks A (left post) and B (right post, at the
-    same height) as the goal-line axis (x = 0). Tests consecutive ball segments P1->P2
-    against A-B using 2D cross products, enforcing kicker-to-goal direction so rebounds
-    back out never count.
+    Builds a 2D goal-gap quad from two operator-dragged post/cone boxes (sorted left/right
+    by image x). Quad spans the inner edges of the two boxes horizontally, and from the
+    higher box top to the lower box bottom vertically (no crossbar assumption).
+    Tests consecutive real ball segments P1->P2 against the gap quad, enforcing
+    kicker-to-goal direction so rebounds back out never count.
     """
 
     def __init__(
         self,
-        line_a: Tuple[float, float],
-        line_b: Tuple[float, float],
+        box1: Tuple[float, float, float, float],
+        box2: Tuple[float, float, float, float],
+        frame_size: Optional[Tuple[int, int]] = None,
         goal_width_m: float = CONFIG["DEFAULT_GOAL_WIDTH_M"],
-        force_two_post: Optional[bool] = None,
     ) -> None:
-        ax, ay, bx, by = float(line_a[0]), float(line_a[1]), float(line_b[0]), float(line_b[1])
-        use_two_post = bool(CONFIG["FORCE_TWO_POST_MODE"]) if force_two_post is None else bool(force_two_post)
-        # With FORCE_TWO_POST_MODE=True, always take the horizontal two-post path (no OVER)
-        self.is_vertical_post = False if use_two_post else (abs(ay - by) >= abs(ax - bx))
-        if self.is_vertical_post and ay < by:
-            ax, ay, bx, by = bx, by, ax, ay
+        fw = int(frame_size[0]) if frame_size is not None else int(CONFIG["CAMERA_WIDTH"])
+        fh = int(frame_size[1]) if frame_size is not None else int(CONFIG["CAMERA_HEIGHT"])
+        if fw <= 0 or fh <= 0:
+            raise ValueError("Reference frame size must be positive.")
 
-        self.line_a, self.line_b = (ax, ay), (bx, by)
-        self.ab_x, self.ab_y = bx - ax, by - ay
-        self.line_len_px = math.hypot(self.ab_x, self.ab_y)
-        if self.line_len_px < 10.0:
-            raise ValueError("Goal post clicks A and B must be at least 10 pixels apart.")
+        b1 = (float(box1[0]), float(box1[1]), float(box1[2]), float(box1[3]))
+        b2 = (float(box2[0]), float(box2[1]), float(box2[2]), float(box2[3]))
+        if b1[2] <= 0.0 or b1[3] <= 0.0 or b2[2] <= 0.0 or b2[3] <= 0.0:
+            raise ValueError("Post boxes must have positive width and height.")
 
+        # Sort by horizontal centre so left_box is always on the left
+        if (b1[0] + 0.5 * b1[2]) <= (b2[0] + 0.5 * b2[2]):
+            left_px, right_px = b1, b2
+        else:
+            left_px, right_px = b2, b1
+
+        self._norm_left = (left_px[0] / fw, left_px[1] / fh, left_px[2] / fw, left_px[3] / fh)
+        self._norm_right = (right_px[0] / fw, right_px[1] / fh, right_px[2] / fw, right_px[3] / fh)
         self.goal_width_m = max(0.1, float(goal_width_m))
-        self.metres_per_pixel = self.goal_width_m / self.line_len_px
         self.kicker_side_sign: float = 1.0
+        self.last_debug_info: Optional[Dict[str, Any]] = None
+
+        self._ref_frame_size: Tuple[int, int] = (0, 0)
+        self._apply_frame_size(fw, fh)
+
+    def _apply_frame_size(self, fw: int, fh: int) -> None:
+        self._ref_frame_size = (fw, fh)
+        lx, ly, lw, lh = (
+            self._norm_left[0] * fw,
+            self._norm_left[1] * fh,
+            self._norm_left[2] * fw,
+            self._norm_left[3] * fh,
+        )
+        rx, ry, rw, rh = (
+            self._norm_right[0] * fw,
+            self._norm_right[1] * fh,
+            self._norm_right[2] * fw,
+            self._norm_right[3] * fh,
+        )
+        self.left_box = (lx, ly, lw, lh)
+        self.right_box = (rx, ry, rw, rh)
+
+        # Quad from INNER edges of the two boxes; top = higher top (min y), bottom = lower bottom (max y)
+        self.x_left = lx + lw
+        self.x_right = rx
+        self.y_top = min(ly, ry)
+        self.y_bottom = max(ly + lh, ry + rh)
+
+        self.gap_width_px = self.x_right - self.x_left
+        if self.gap_width_px < 10.0:
+            raise ValueError("Inner edges of post boxes must be at least 10 pixels apart.")
+        self.gap_height_px = max(10.0, self.y_bottom - self.y_top)
+
+        y_mid = 0.5 * (self.y_top + self.y_bottom)
+        self.line_a = (self.x_left, y_mid)
+        self.line_b = (self.x_right, y_mid)
+        self.ab_x = self.x_right - self.x_left
+        self.ab_y = 0.0
+        self.line_len_px = self.gap_width_px
+        self.quad_points: Tuple[Tuple[float, float], ...] = (
+            (self.x_left, self.y_top),
+            (self.x_right, self.y_top),
+            (self.x_right, self.y_bottom),
+            (self.x_left, self.y_bottom),
+        )
+
+        # Assumes ball flight roughly parallel to the goal line; deeper perspective correction is out of scope.
+        self.metres_per_pixel = self.goal_width_m / self.gap_width_px
+
+    def rescale_if_needed(self, frame_w: int, frame_h: int) -> None:
+        if frame_w > 0 and frame_h > 0 and (frame_w, frame_h) != self._ref_frame_size:
+            self._apply_frame_size(frame_w, frame_h)
+
+    def point_in_quad(self, pt: Tuple[float, float]) -> bool:
+        return (self.x_left <= pt[0] <= self.x_right) and (self.y_top <= pt[1] <= self.y_bottom)
 
     def signed_distance_from_line(self, pt: Tuple[float, float]) -> float:
-        """Signed distance (px) from line A-B: >0 kicker side, 0 on line, <0 inside goal."""
+        """Signed distance (px) from goal plane: >0 kicker side, 0 on plane, <0 behind goal."""
         c = cross_2d(self.ab_x, self.ab_y, pt[0] - self.line_a[0], pt[1] - self.line_a[1])
         return self.kicker_side_sign * (c / self.line_len_px)
 
     def project_t(self, pt: Tuple[float, float]) -> float:
-        """Normalized position t along segment A->B (0.0 = A, 1.0 = B)."""
-        return ((pt[0] - self.line_a[0]) * self.ab_x + (pt[1] - self.line_a[1]) * self.ab_y) / (self.line_len_px ** 2)
+        """Normalized horizontal position u along gap (0.0 = left inner edge, 1.0 = right inner edge)."""
+        return (pt[0] - self.x_left) / self.gap_width_px
 
     def set_kicker_side_from_point(self, ball_start: Tuple[float, float]) -> None:
         c = cross_2d(self.ab_x, self.ab_y, ball_start[0] - self.line_a[0], ball_start[1] - self.line_a[1])
@@ -1530,6 +1600,20 @@ class GoalLineDetector:
     def kmh_to_px_speed(self, speed_kmh: float) -> float:
         return float(speed_kmh) / max(1e-9, self.metres_per_pixel * 3.6)
 
+    def _record_debug(
+        self,
+        verdict: str,
+        reason: str,
+        entry_pt: Optional[Tuple[float, float]],
+        u_val: Optional[float],
+    ) -> None:
+        self.last_debug_info = {
+            "verdict": verdict,
+            "reason": reason,
+            "entry_point": entry_pt,
+            "u": u_val,
+        }
+
     def check_crossing(
         self,
         p1: Tuple[float, float],
@@ -1538,39 +1622,51 @@ class GoalLineDetector:
         initial_radius: float = 20.0,
     ) -> Optional[CrossingResult]:
         """
-        Test whether ball segment P1->P2 crosses the goal-line axis in the forward
-        direction (kicker side -> inside goal) using 2D cross products.
+        Test whether real ball segment P1->P2 enters the gap quad in the forward
+        direction (kicker side -> toward goal), or crosses the goal plane wide/over.
         """
         sd1 = self.signed_distance_from_line(p1)
         sd2 = self.signed_distance_from_line(p2)
-
-        # Direction gate: must move forward from kicker side (sd1 >= 0) across x=0 (sd2 <= 0)
         delta_sd = sd1 - sd2
+
+        # Direction gate: must move forward from kicker side toward goal
         if delta_sd <= 1e-6:
             return None
-        if not (sd1 >= 0.0 and sd2 <= 0.0):
-            return None
 
-        # Cross-product intersection on segment A-B (exact or within slight end tolerance)
-        intersects, exact_pt, t_seg = segment_intersects_segment_cross(p1, p2, self.line_a, self.line_b)
-        if intersects and exact_pt is not None and t_seg is not None:
-            ix, iy = exact_pt
-            t = t_seg
-        else:
-            u = max(0.0, min(1.0, sd1 / delta_sd))
-            ix = p1[0] + u * (p2[0] - p1[0])
-            iy = p1[1] + u * (p2[1] - p1[1])
-            t = self.project_t((ix, iy))
+        # 1. Segment-vs-gap-quad test (prevents tunneling on fast shots)
+        if not self.point_in_quad(p1):
+            hit, entry_pt, _ = segment_intersects_rect(
+                p1, p2, self.x_left, self.x_right, self.y_top, self.y_bottom
+            )
+            if hit and entry_pt is not None:
+                u_clamped = max(0.0, min(1.0, self.project_t(entry_pt)))
+                label = self._describe_goal_spot(u_clamped, radius_at_p2, initial_radius)
+                self._record_debug("GOAL", f"Entered gap quad ({label})", entry_pt, u_clamped)
+                return CrossingResult("GOAL", entry_pt, u_clamped, label)
 
-        t_tol = float(CONFIG["OPENING_T_TOLERANCE"])
-        if -t_tol <= t <= 1.0 + t_tol:
-            t_clamped = max(0.0, min(1.0, t))
-            label = self._describe_goal_spot(t_clamped, radius_at_p2, initial_radius)
-            return CrossingResult("GOAL", (ix, iy), t_clamped, label)
+        # 2. Above cone/post tops: enters horizontal gap above y_top while moving forward
+        if not (self.x_left <= p1[0] <= self.x_right and p1[1] < self.y_top):
+            hit_over, over_pt, _ = segment_intersects_rect(
+                p1, p2, self.x_left, self.x_right, -1e9, self.y_top - 1e-6
+            )
+            if hit_over and over_pt is not None:
+                u_over = max(0.0, min(1.0, self.project_t(over_pt)))
+                self._record_debug("OVER", "Above quad top", over_pt, u_over)
+                return CrossingResult("OVER", over_pt, u_over, "Over the bar")
 
-        if self.is_vertical_post and t > 1.0 + t_tol:
-            return CrossingResult("OVER", (ix, iy), t, "Over the bar")
-        return CrossingResult("WIDE", (ix, iy), t, "Wide of post")
+        # 3. Crosses the goal plane outside the gap's horizontal extent -> WIDE
+        if sd1 >= 0.0 and sd2 <= 0.0:
+            frac = max(0.0, min(1.0, sd1 / delta_sd))
+            ix = p1[0] + frac * (p2[0] - p1[0])
+            iy = p1[1] + frac * (p2[1] - p1[1])
+            u_wide = self.project_t((ix, iy))
+            if iy < self.y_top:
+                self._record_debug("OVER", "Crossed goal plane above quad top", (ix, iy), u_wide)
+                return CrossingResult("OVER", (ix, iy), u_wide, "Over the bar")
+            self._record_debug("WIDE", "Crossed goal plane outside posts", (ix, iy), u_wide)
+            return CrossingResult("WIDE", (ix, iy), u_wide, "Wide of post")
+
+        return None
 
     def check_timeout_or_occlusion(
         self,
@@ -1579,8 +1675,8 @@ class GoalLineDetector:
         timed_out: bool,
     ) -> Optional[CrossingResult]:
         """
-        If ball disappears right while approaching the opening (net occlusion), or
-        times out right near the goal-line plane outside the posts, classify accordingly.
+        If ball disappears right while approaching the gap (net occlusion), or
+        times out right near the goal plane outside the posts, classify accordingly.
         """
         reals = [s for s in samples if not s.predicted]
         if len(reals) >= 2:
@@ -1588,27 +1684,33 @@ class GoalLineDetector:
             sd_prev = self.signed_distance_from_line((p_prev.x, p_prev.y))
             sd_last = self.signed_distance_from_line((p_last.x, p_last.y))
             delta_sd = sd_prev - sd_last
+            occ_dist = float(CONFIG["NET_OCCLUSION_HEIGHT_FRAC"]) * self.gap_height_px
 
-            if (not timed_out) and delta_sd > 1e-3 and abs(sd_last) <= CONFIG["NET_OCCLUSION_DIST_PX"]:
-                u = sd_prev / delta_sd
-                px = p_prev.x + u * (p_last.x - p_prev.x)
-                py = p_prev.y + u * (p_last.y - p_prev.y)
-                t = self.project_t((px, py))
-                t_tol = float(CONFIG["OPENING_T_TOLERANCE"])
-                if -t_tol <= t <= 1.0 + t_tol:
-                    tc = max(0.0, min(1.0, t))
-                    return CrossingResult("GOAL", (px, py), tc, self._describe_goal_spot(tc, p_last.radius, initial_radius))
+            if (not timed_out) and delta_sd > 1e-3 and abs(sd_last) <= occ_dist:
+                frac = sd_prev / delta_sd
+                px = p_prev.x + frac * (p_last.x - p_prev.x)
+                py = p_prev.y + frac * (p_last.y - p_prev.y)
+                u = self.project_t((px, py))
+                if 0.0 <= u <= 1.0 and self.y_top <= py <= self.y_bottom:
+                    uc = max(0.0, min(1.0, u))
+                    label = self._describe_goal_spot(uc, p_last.radius, initial_radius)
+                    self._record_debug("GOAL", f"Net occlusion ({label})", (px, py), uc)
+                    return CrossingResult("GOAL", (px, py), uc, label)
 
         if timed_out:
+            area_dist = float(CONFIG["GOAL_LINE_AREA_HEIGHT_FRAC"]) * self.gap_height_px
             if reals:
                 last_pt = (reals[-1].x, reals[-1].y)
                 sd_end = self.signed_distance_from_line(last_pt)
-                t_end = self.project_t(last_pt)
-                if abs(sd_end) <= CONFIG["GOAL_LINE_AREA_PX"]:
-                    if self.is_vertical_post and t_end > 1.0:
-                        return CrossingResult("OVER", last_pt, t_end, "Over the bar")
-                    if t_end < 0.0 or (not self.is_vertical_post and t_end > 1.0):
-                        return CrossingResult("WIDE", last_pt, t_end, "Wide of post")
+                u_end = self.project_t(last_pt)
+                if abs(sd_end) <= area_dist:
+                    if last_pt[1] < self.y_top and 0.0 <= u_end <= 1.0:
+                        self._record_debug("OVER", "Timeout near plane above quad top", last_pt, u_end)
+                        return CrossingResult("OVER", last_pt, u_end, "Over the bar")
+                    if u_end < 0.0 or u_end > 1.0:
+                        self._record_debug("WIDE", "Timeout near plane outside posts", last_pt, u_end)
+                        return CrossingResult("WIDE", last_pt, u_end, "Wide of post")
+            self._record_debug("MISS", "Timed out before reaching goal area", None, None)
             return CrossingResult("MISS", None, None, "Off target")
         return None
 
@@ -1826,6 +1928,7 @@ class ResultPanel:
         best_today: int,
         elapsed_sec: float,
         goal_line: Optional[Tuple[Tuple[float, float], Tuple[float, float]]] = None,
+        goal_quad: Optional[Tuple[Tuple[float, float], ...]] = None,
         for_snapshot: bool = False,
     ) -> "np.ndarray":
         """Render the full-frame, 3-metre-readable hype result overlay."""
@@ -1837,7 +1940,13 @@ class ResultPanel:
         dim[:] = (10, 14, 22)
         cv2.addWeighted(dim, 0.35, canvas, 0.65, 0, canvas)
 
-        if goal_line is not None:
+        if goal_quad is not None and len(goal_quad) == 4:
+            qpts = np.array([[int(round(px)), int(round(py))] for px, py in goal_quad], dtype=np.int32)
+            q_ov = canvas.copy()
+            cv2.fillPoly(q_ov, [qpts], (0, 200, 90))
+            cv2.addWeighted(q_ov, 0.20, canvas, 0.80, 0, canvas)
+            cv2.polylines(canvas, [qpts], True, (0, 235, 110), 2, cv2.LINE_AA)
+        elif goal_line is not None:
             ga = (int(round(goal_line[0][0])), int(round(goal_line[0][1])))
             gb = (int(round(goal_line[1][0])), int(round(goal_line[1][1])))
             cv2.line(canvas, ga, gb, (0, 235, 110), 3, cv2.LINE_AA)
@@ -2005,7 +2114,9 @@ class KickStateMachine:
     def __init__(self, goal_width_m: float) -> None:
         self.goal_width_m = goal_width_m
         self.state = self.STATE_SETUP_GOAL
-        self.goal_clicks: List[Tuple[int, int]] = []
+        self.post_boxes: List[Tuple[int, int, int, int]] = []
+        self._post_drag_start: Optional[Tuple[int, int]] = None
+        self._post_drag_curr: Optional[Tuple[int, int]] = None
         self.goal_detector: Optional[GoalLineDetector] = None
         self.ball_tracker = BallTracker()
         self.debug_mode: bool = True
@@ -2017,28 +2128,32 @@ class KickStateMachine:
         self._kick_start: Optional[float] = None
         self._kick_speeds_px_s: List[float] = []
         self._kick_trail: List[Tuple[float, float]] = []
+        self._last_real_pt: Optional[Tuple[float, float]] = None
         self._last_sample: Optional[BallSample] = None
         self.result_record: Optional[PenaltyRecord] = None
         self._result_base_frame: Optional["np.ndarray"] = None
         self._result_timestamp: float = 0.0
         self._today_scores: List[int] = load_today_scores(CONFIG["RESULTS_CSV_PATH"])
         self.best_today_score: int = max(self._today_scores, default=0)
-        self.status_hint = "Click left post, then right post (at the same height)"
+        self.status_hint = "Drag a box around post/cone 1, then post/cone 2"
 
     def recover_from_error(self) -> None:
         """Reset transient kick state after an unexpected runtime error while keeping setup if possible."""
+        self._post_drag_start = None
+        self._post_drag_curr = None
         self._ball_drag_start = None
         self._ball_drag_curr = None
         self._kick_trigger.reset()
         self._kick_start = None
         self._kick_speeds_px_s = []
         self._kick_trail = []
+        self._last_real_pt = None
         self.result_record = None
         self._result_base_frame = None
         if self.goal_detector is None:
-            self.goal_clicks.clear()
+            self.post_boxes.clear()
             self.state = self.STATE_SETUP_GOAL
-            self.status_hint = "Recovered from error. Click left post, then right post (at the same height)."
+            self.status_hint = "Recovered from error. Drag a box around post/cone 1, then post/cone 2."
         elif self.ball_tracker.is_initialized and not self.ball_tracker.is_lost:
             self.state = self.STATE_READY
             self.status_hint = "Recovered from error. Hold ball still for 1.0 s to arm..."
@@ -2050,22 +2165,38 @@ class KickStateMachine:
         if frame is None:
             return
 
-        if self.state == self.STATE_SETUP_GOAL and event == cv2.EVENT_LBUTTONDOWN:
-            self.goal_clicks.append((x, y))
-            if len(self.goal_clicks) == 1:
-                self.status_hint = "Click right post (at the same height as left post)"
-            else:
-                try:
-                    self.goal_detector = GoalLineDetector(
-                        self.goal_clicks[0],
-                        self.goal_clicks[1],
-                        goal_width_m=self.goal_width_m,
-                    )
-                    self.state = self.STATE_SETUP_BALL
-                    self.status_hint = "Click on the ball (or drag a small box around it)"
-                except ValueError:
-                    self.goal_clicks.clear()
-                    self.status_hint = "Posts too close. Click left post, then right post (at the same height)"
+        if self.state == self.STATE_SETUP_GOAL:
+            if event == cv2.EVENT_LBUTTONDOWN:
+                self._post_drag_start = (x, y)
+                self._post_drag_curr = (x, y)
+            elif event == cv2.EVENT_MOUSEMOVE and self._post_drag_start is not None:
+                self._post_drag_curr = (x, y)
+            elif event == cv2.EVENT_LBUTTONUP and self._post_drag_start is not None:
+                sx, sy = self._post_drag_start
+                self._post_drag_start = None
+                self._post_drag_curr = None
+                dx, dy = abs(x - sx), abs(y - sy)
+                min_px = int(CONFIG["POST_MIN_BOX_PX"])
+                if dx < min_px or dy < min_px:
+                    self.status_hint = f"Box too small. Drag a box around post/cone {len(self.post_boxes) + 1}."
+                    return
+                self.post_boxes.append((min(sx, x), min(sy, y), dx, dy))
+                if len(self.post_boxes) == 1:
+                    self.status_hint = "Drag a box around post/cone 2"
+                else:
+                    fh, fw = frame.shape[:2]
+                    try:
+                        self.goal_detector = GoalLineDetector(
+                            self.post_boxes[0],
+                            self.post_boxes[1],
+                            frame_size=(fw, fh),
+                            goal_width_m=self.goal_width_m,
+                        )
+                        self.state = self.STATE_SETUP_BALL
+                        self.status_hint = "Click on the ball (or drag a small box around it)"
+                    except ValueError:
+                        self.post_boxes.clear()
+                        self.status_hint = "Posts too close or overlapping. Drag a box around post/cone 1"
             return
 
         # Allow clicking/dragging ball during SETUP_BALL, or directly when ball is lost in READY
@@ -2105,18 +2236,22 @@ class KickStateMachine:
         if key_char == "d":
             self.debug_mode = not self.debug_mode
         elif key_char == "g":
-            self.goal_clicks.clear()
+            self.post_boxes.clear()
+            self._post_drag_start = None
+            self._post_drag_curr = None
             self.goal_detector = None
             self.result_record = None
             self._result_base_frame = None
             self._ball_drag_start = None
             self._ball_drag_curr = None
+            self._last_real_pt = None
             self._kick_trigger.reset()
             self.state = self.STATE_SETUP_GOAL
-            self.status_hint = "Click left post, then right post (at the same height)"
+            self.status_hint = "Drag a box around post/cone 1, then post/cone 2"
         elif key_char == "b":
             self.ball_tracker = BallTracker()
             self._last_sample = None
+            self._last_real_pt = None
             self.result_record = None
             self._result_base_frame = None
             self._ball_drag_start = None
@@ -2124,7 +2259,7 @@ class KickStateMachine:
             self._kick_trigger.reset()
             if self.goal_detector is None:
                 self.state = self.STATE_SETUP_GOAL
-                self.status_hint = "Click left post, then right post (at the same height)"
+                self.status_hint = "Drag a box around post/cone 1, then post/cone 2"
             else:
                 self.state = self.STATE_SETUP_BALL
                 self.status_hint = "Click on the ball (or drag a small box around it)"
@@ -2135,17 +2270,18 @@ class KickStateMachine:
             self._kick_start = None
             self._kick_speeds_px_s = []
             self._kick_trail = []
+            self._last_real_pt = None
             self._last_sample = None
             if self.goal_detector is None:
                 self.state = self.STATE_SETUP_GOAL
-                self.status_hint = "Click left post, then right post (at the same height)"
+                self.status_hint = "Drag a box around post/cone 1, then post/cone 2"
             else:
                 self.ball_tracker = BallTracker()
                 self.state = self.STATE_SETUP_BALL
                 self.status_hint = "Next visitor: Click on the ball, then press [SPACE]"
         elif key_char == " ":
             if self.goal_detector is None:
-                self.status_hint = "Select the goal first: click left post, then right post (at the same height)."
+                self.status_hint = "Select the goal first: drag a box around post/cone 1, then post/cone 2."
             elif not self.ball_tracker.is_initialized or self.ball_tracker.is_lost:
                 self.status_hint = "Click on the ball first before pressing [SPACE]."
             elif self.state in (self.STATE_SETUP_BALL, self.STATE_READY):
@@ -2155,11 +2291,13 @@ class KickStateMachine:
                     if self.ball_tracker.samples:
                         last = self.ball_tracker.samples[-1]
                         self._last_sample = last
+                        self.goal_detector.rescale_if_needed(frame.shape[1], frame.shape[0])
                         self.goal_detector.set_kicker_side_from_point((last.x, last.y))
                 self._kick_trigger.reset()
                 self._kick_start = None
                 self._kick_speeds_px_s = []
                 self._kick_trail = []
+                self._last_real_pt = None
                 self.state = self.STATE_READY
                 self.status_hint = "Hold ball still for 1.0 s to arm..."
 
@@ -2168,8 +2306,8 @@ class KickStateMachine:
         if self.state != self.STATE_RESULT or self.result_record is None or self._result_base_frame is None:
             return None
         elapsed = max(0.0, now - self._result_timestamp)
-        goal_seg = (
-            (self.goal_detector.line_a, self.goal_detector.line_b)
+        goal_quad = (
+            self.goal_detector.quad_points
             if (self.goal_detector is not None and self.debug_mode)
             else None
         )
@@ -2178,7 +2316,7 @@ class KickStateMachine:
             self.result_record,
             self.best_today_score,
             elapsed,
-            goal_line=goal_seg,
+            goal_quad=goal_quad,
             for_snapshot=False,
         )
 
@@ -2194,6 +2332,9 @@ class KickStateMachine:
         res_img = self.render_result(timestamp)
         if res_img is not None:
             return res_img
+
+        if self.goal_detector is not None and frame is not None:
+            self.goal_detector.rescale_if_needed(frame.shape[1], frame.shape[0])
 
         sample: Optional[BallSample] = None
         if self.state in (self.STATE_SETUP_BALL, self.STATE_READY, self.STATE_TRACKING) and self.ball_tracker.is_initialized:
@@ -2289,16 +2430,18 @@ class KickStateMachine:
             prev_pts: List[Tuple[float, float]] = []
             if self._kick_trigger.rest_anchor is not None:
                 prev_pts.append(self._kick_trigger.rest_anchor)
-            for s in list(self.ball_tracker.samples)[-2:]:
+            real_samples = [s for s in self.ball_tracker.samples if not s.predicted]
+            for s in real_samples[-2:]:
                 pt = (s.x, s.y)
                 if not prev_pts or math.hypot(pt[0] - prev_pts[-1][0], pt[1] - prev_pts[-1][1]) > 1.0:
                     prev_pts.append(pt)
-            self._kick_trail = prev_pts if prev_pts else [(sample.x, sample.y)]
+            self._kick_trail = prev_pts if prev_pts else ([(sample.x, sample.y)] if not sample.predicted else [])
+            self._last_real_pt = (sample.x, sample.y) if not sample.predicted else (prev_pts[-1] if prev_pts else None)
             self.status_hint = "TRACKING KICK..."
-            if self.goal_detector is not None and len(self._kick_trail) >= 2:
+            if self.goal_detector is not None and not sample.predicted and len(prev_pts) >= 2:
                 crossing = self.goal_detector.check_crossing(
-                    self._kick_trail[-2],
-                    self._kick_trail[-1],
+                    prev_pts[-2],
+                    prev_pts[-1],
                     sample.radius,
                     self.ball_tracker.initial_radius,
                 )
@@ -2310,23 +2453,27 @@ class KickStateMachine:
     def _handle_tracking(self, frame: "np.ndarray", sample: Optional[BallSample], timestamp: float) -> None:
         if self.goal_detector is None:
             self.state = self.STATE_SETUP_GOAL
-            self.status_hint = "Goal line not set. Click left post, then right post (at the same height)."
+            self.status_hint = "Goal not set. Drag a box around post/cone 1, then post/cone 2."
             return
 
         if sample is not None:
             self._kick_trail.append((sample.x, sample.y))
-            if not sample.predicted and sample.speed_px_s > 0.0:
-                self._kick_speeds_px_s.append(sample.speed_px_s)
-            if len(self._kick_trail) >= 2:
-                crossing = self.goal_detector.check_crossing(
-                    self._kick_trail[-2],
-                    self._kick_trail[-1],
-                    sample.radius,
-                    self.ball_tracker.initial_radius,
-                )
-                if crossing is not None:
-                    self._latch_result(frame, crossing, timestamp)
-                    return
+            if not sample.predicted:
+                if sample.speed_px_s > 0.0:
+                    self._kick_speeds_px_s.append(sample.speed_px_s)
+                curr_real = (sample.x, sample.y)
+                if self._last_real_pt is not None:
+                    crossing = self.goal_detector.check_crossing(
+                        self._last_real_pt,
+                        curr_real,
+                        sample.radius,
+                        self.ball_tracker.initial_radius,
+                    )
+                    if crossing is not None:
+                        self._last_real_pt = curr_real
+                        self._latch_result(frame, crossing, timestamp)
+                        return
+                self._last_real_pt = curr_real
 
         if self.ball_tracker.is_lost:
             occ = self.goal_detector.check_timeout_or_occlusion(
@@ -2351,7 +2498,7 @@ class KickStateMachine:
     def _latch_result(self, frame: "np.ndarray", crossing: CrossingResult, timestamp: float) -> None:
         if self.goal_detector is None:
             self.state = self.STATE_SETUP_GOAL
-            self.status_hint = "Goal line not set. Click left post, then right post (at the same height)."
+            self.status_hint = "Goal not set. Drag a box around post/cone 1, then post/cone 2."
             return
 
         # Visitor-facing outcomes are strictly GOAL, WIDE, and MISS (never OVER)
@@ -2401,33 +2548,62 @@ class KickStateMachine:
             rec,
             self.best_today_score,
             float(CONFIG["RESULT_OVERLAY_DURATION_SEC"]),
-            goal_line=(self.goal_detector.line_a, self.goal_detector.line_b),
+            goal_quad=self.goal_detector.quad_points,
             for_snapshot=True,
         )
         csv_path, snap_path = ResultPanel.save_outputs(rec, snapshot_img)
         # Keep in-memory daily list updated after saving (fallback if CSV is missing/locked)
         self._today_scores.append(score)
+        debug_suffix = ""
+        if self.debug_mode and self.goal_detector.last_debug_info is not None:
+            dbg = self.goal_detector.last_debug_info
+            u_str = f"{dbg['u']:.3f}" if dbg["u"] is not None else "None"
+            debug_suffix = f" | [DEBUG u={u_str}, reason={dbg['reason']}]"
         print(
             f"[{rec.timestamp_iso}] {rec.result} | {rec.detail_line} | "
             f"Score: {rec.score}/100 ({rec.rank_title}) | "
-            f"Saved -> {csv_path}" + (f", {snap_path}" if snap_path else "")
+            f"Saved -> {csv_path}" + (f", {snap_path}" if snap_path else "") + debug_suffix
         )
 
     def _draw_goal_overlay(self, frame: "np.ndarray") -> None:
         if self.goal_detector is not None:
             gd = self.goal_detector
-            a = (int(round(gd.line_a[0])), int(round(gd.line_a[1])))
-            b = (int(round(gd.line_b[0])), int(round(gd.line_b[1])))
-            cv2.line(frame, a, b, (0, 235, 110), 3, cv2.LINE_AA)
-            cv2.circle(frame, a, 7, (0, 255, 255), -1, cv2.LINE_AA)
-            cv2.circle(frame, b, 7, (0, 255, 255), -1, cv2.LINE_AA)
-            _draw_text(frame, "Left", (a[0] + 10, a[1] + 4), 0.52, (0, 255, 255), 2)
-            _draw_text(frame, "Right (x=0)", (b[0] + 10, max(24, b[1] - 6)), 0.52, (0, 255, 110), 2)
+            gd.rescale_if_needed(frame.shape[1], frame.shape[0])
+            qpts = np.array([[int(round(px)), int(round(py))] for px, py in gd.quad_points], dtype=np.int32)
+            q_ov = frame.copy()
+            cv2.fillPoly(q_ov, [qpts], (0, 200, 90))
+            cv2.addWeighted(q_ov, 0.22, frame, 0.78, 0, frame)
+            cv2.polylines(frame, [qpts], True, (0, 235, 110), 2, cv2.LINE_AA)
+
+            for box, label in ((gd.left_box, "L"), (gd.right_box, "R")):
+                bx, by, bw, bh = [int(round(v)) for v in box]
+                cv2.rectangle(frame, (bx, by), (bx + bw, by + bh), (0, 255, 255), 1, cv2.LINE_AA)
+                _draw_text(frame, label, (bx + 4, max(20, by - 4)), 0.48, (0, 255, 255), 1)
+
+            if self.debug_mode and gd.last_debug_info is not None:
+                dbg = gd.last_debug_info
+                ep = dbg.get("entry_point")
+                if ep is not None:
+                    ex, ey = int(round(ep[0])), int(round(ep[1]))
+                    cv2.circle(frame, (ex, ey), 7, (0, 165, 255), -1, cv2.LINE_AA)
+                u_val = dbg.get("u")
+                u_txt = f"u={u_val:.2f}" if u_val is not None else "u=-"
+                _draw_text(
+                    frame,
+                    f"{dbg.get('verdict', '')} ({u_txt}): {dbg.get('reason', '')}",
+                    (14, 54),
+                    0.50,
+                    (0, 235, 255),
+                    1,
+                )
             return
 
-        for idx, pt in enumerate(self.goal_clicks):
-            cv2.circle(frame, pt, 7, (0, 235, 110), -1, cv2.LINE_AA)
-            _draw_text(frame, "Left" if idx == 0 else "Right", (pt[0] + 10, pt[1] - 6), 0.55, (0, 235, 110), 2)
+        for idx, (bx, by, bw, bh) in enumerate(self.post_boxes):
+            cv2.rectangle(frame, (bx, by), (bx + bw, by + bh), (0, 235, 110), 2, cv2.LINE_AA)
+            _draw_text(frame, f"Post {idx + 1}", (bx + 4, max(20, by - 6)), 0.52, (0, 235, 110), 2)
+
+        if self._post_drag_start is not None and self._post_drag_curr is not None:
+            cv2.rectangle(frame, self._post_drag_start, self._post_drag_curr, (0, 255, 255), 2)
 
     def _draw_status_bar(self, frame: "np.ndarray") -> None:
         h, w = frame.shape[:2]
@@ -2470,26 +2646,43 @@ def build_camera_error_frame(camera_source: Union[int, str]) -> "np.ndarray":
 def run_selftest() -> int:
     """Verify geometry, scoring, sub-scores, speed words, titles, tips, rank, kick trigger, jump gate & HSV."""
     print("Running GoalLineDetector, kick-trigger, jump-gate & result-analysis self-tests...")
-    # Legacy vertical-post detector (explicitly force_two_post=False so existing test #5 stays intact)
+    # Quad goal detector: left post box (380, 260, 20, 180), right post box (600, 280, 20, 160)
+    # Inner gap quad: x in [400, 600], y in [260, 440], width=200px, height=180px
     detector = GoalLineDetector(
-        line_a=(500.0, 560.0),
-        line_b=(500.0, 240.0),
+        box1=(600.0, 280.0, 20.0, 160.0),  # intentionally passed right-first to verify x-sorting
+        box2=(380.0, 260.0, 20.0, 180.0),
+        frame_size=(1280, 720),
         goal_width_m=2.0,
-        force_two_post=False,
     )
-    detector.set_kicker_side_from_point((150.0, 520.0))
+    detector.set_kicker_side_from_point((500.0, 620.0))
 
-    # 1. Clear crossing inside goal opening
-    r_clear = detector.check_crossing((470.0, 410.0), (530.0, 390.0))
-    # 2. Clear miss (shot stops well short of x = 0)
-    r_miss = detector.check_crossing((280.0, 420.0), (410.0, 400.0))
-    # 3. Fast jump over the line between frames (many pixels per frame)
-    r_jump = detector.check_crossing((310.0, 310.0), (680.0, 270.0))
-    # 4. Back-crossing (rebound exiting goal must NOT count)
-    r_back = detector.check_crossing((540.0, 400.0), (460.0, 405.0))
-    # Extra: legacy vertical-post OVER and WIDE
-    r_over = detector.check_crossing((450.0, 170.0), (550.0, 130.0))
-    r_wide = detector.check_crossing((470.0, 610.0), (530.0, 610.0))
+    # 1. Centre shot -> GOAL (Centre)
+    r_clear = detector.check_crossing((500.0, 480.0), (500.0, 380.0))
+    # 2. Clear miss (short of quad) -> None
+    r_miss = detector.check_crossing((500.0, 580.0), (500.0, 490.0))
+    # 3. Fast one-frame jump across the entire gap (no tunneling) -> GOAL
+    r_jump = detector.check_crossing((500.0, 560.0), (500.0, 180.0))
+    # 4. Bounce-back toward kicker (rebound out) -> None
+    r_back = detector.check_crossing((500.0, 360.0), (500.0, 500.0))
+    # 5. Above cone/post tops -> OVER (visitor sees WIDE)
+    r_over = detector.check_crossing((370.0, 230.0), (470.0, 210.0))
+    # 6. Wide left & wide right -> WIDE
+    r_wide_left = detector.check_crossing((350.0, 460.0), (350.0, 300.0))
+    r_wide_right = detector.check_crossing((650.0, 460.0), (650.0, 300.0))
+    r_wide = (
+        r_wide_left is not None and r_wide_left.verdict == "WIDE"
+        and r_wide_right is not None and r_wide_right.verdict == "WIDE"
+    )
+    # Near-left (low) and near-right post shots -> GOAL with Left/Right corner
+    r_near_left = detector.check_crossing((415.0, 470.0), (415.0, 430.0))
+    r_near_right = detector.check_crossing((585.0, 470.0), (585.0, 310.0))
+    # Ball lost heading into gap -> occlusion GOAL
+    occ_samples = [
+        BallSample(500.0, 420.0, 20.0, 0.0, predicted=False),
+        BallSample(500.0, 380.0, 20.0, 0.03, predicted=False),
+        BallSample(500.0, 350.0, 20.0, 0.06, predicted=True),
+    ]
+    r_occ = detector.check_timeout_or_occlusion(occ_samples, initial_radius=20.0, timed_out=False)
 
     # Scoring checks: MISS must stay < 40; corner GOAL > dead-centre GOAL (backward compatible int return)
     miss_score = ResultPanel.compute_score("MISS", 110.0, None)
@@ -2556,19 +2749,15 @@ def run_selftest() -> int:
         and len(red_ranges) == 2
     )
 
-    # 13. Two-post goal model: default FORCE_TWO_POST_MODE never returns OVER and uses Left/Centre/Right
-    two_post = GoalLineDetector(line_a=(480.0, 560.0), line_b=(520.0, 240.0), goal_width_m=2.0)
-    two_post.set_kicker_side_from_point((150.0, 400.0))
-    tp_past_b = two_post.check_crossing((470.0, 170.0), (570.0, 170.0))
-    tp_left = two_post.check_crossing((450.0, 520.0), (530.0, 520.0))
-    tp_centre = two_post.check_crossing((450.0, 400.0), (550.0, 400.0))
-    tp_right = two_post.check_crossing((450.0, 280.0), (570.0, 280.0))
+    # 13. Quad goal model: near-left/centre/near-right placement, occlusion GOAL & frame rescaling
+    rescaled = GoalLineDetector((380.0, 260.0, 20.0, 180.0), (600.0, 280.0, 20.0, 160.0), frame_size=(1280, 720))
+    rescaled.rescale_if_needed(640, 360)
     two_post_ok = (
-        (not two_post.is_vertical_post)
-        and tp_past_b is not None and tp_past_b.verdict == "WIDE"
-        and tp_left is not None and tp_left.detail_label == "Left corner"
-        and tp_centre is not None and tp_centre.detail_label == "Centre"
-        and tp_right is not None and tp_right.detail_label == "Right corner"
+        r_near_left is not None and r_near_left.verdict == "GOAL" and r_near_left.detail_label == "Left corner"
+        and r_near_right is not None and r_near_right.verdict == "GOAL" and r_near_right.detail_label == "Right corner"
+        and r_clear is not None and r_clear.detail_label == "Centre"
+        and r_occ is not None and r_occ.verdict == "GOAL"
+        and abs(rescaled.gap_width_px - 100.0) < 1e-6
     )
 
     # 14. Unchanged final scores across reference cases
@@ -2653,15 +2842,15 @@ def run_selftest() -> int:
         ("2. Clear miss (short of line) -> None", r_miss is None),
         ("3. Fast jump over line between frames -> GOAL", r_jump is not None and r_jump.verdict == "GOAL"),
         ("4. Back-crossing (rebound out) -> None", r_back is None),
-        ("5. Shot above crossbar -> OVER", r_over is not None and r_over.verdict == "OVER"),
-        ("6. Crossing beyond post end -> WIDE", r_wide is not None and r_wide.verdict == "WIDE"),
+        ("5. Shot above cone/post tops -> OVER", r_over is not None and r_over.verdict == "OVER"),
+        ("6. Crossing wide left & wide right -> WIDE", r_wide),
         ("7. Scoring: MISS stays strictly below 40", miss_score < 40),
         ("8. Scoring: Corner GOAL beats centre GOAL", corner_goal > centre_goal),
         ("9. Kick detection: jitter-safe arming & slow first launch frame triggers", kick_detect_ok),
         ("10. Jump gate: accepts 90 km/h kick & rejects glitch teleport", jump_gate_ok),
         ("11. Speed sanity: median top-N ignores spike & caps at realistic max", speed_cap_ok),
         ("12. Colour model: white ball full-hue & red ball 0/179 wrap-around", colour_model_ok),
-        ("13. Two-post mode: forces horizontal path (no OVER, Left/Centre/Right)", two_post_ok),
+        ("13. Quad goal model: Left/Centre/Right, occlusion GOAL & frame rescaling", two_post_ok),
         ("14. Reference scores unchanged (47, 73, 87, 40, 19)", unchanged_scores_ok),
         ("15. Score breakdown returns Outcome, Power & Accuracy sub-scores", subscores_ok),
         ("16. Speed-word bands (Gentle / Solid / Powerful / Rocket)", speed_words_ok),
@@ -2685,7 +2874,7 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description=(
             "Live single-camera football penalty-kick booth (CPU-only). "
-            "Set the goal by clicking left post, then right post (at the same height)."
+            "Set the goal by dragging a box around each post/cone."
         )
     )
     p.add_argument(
