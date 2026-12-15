@@ -2,8 +2,19 @@
 Football Penalty-Kick Exhibition Booth (Single Side Camera, CPU-Only)
 =====================================================================
 Complete single-file OpenCV + NumPy program for a football (soccer) penalty-kick
-exhibition booth using ONE stationary camera mounted at the SIDE of the goal
-looking along the goal line (the goal segment A-B acts as the y-axis, x = 0).
+exhibition booth using ONE stationary camera mounted near the goal looking across
+the goal line (the goal segment A-B between the two posts acts as the x = 0 axis).
+
+Key features:
+- Click left post, then right post (at the same height); --goal-width sets the
+  real distance in metres between the two posts.
+- Visitor-facing outcomes are GOAL, WIDE, and MISS (indoor/tent setup, no crossbar).
+- Click or drag-box the ball; downscaled CSRT + colour-verified + motion/colour
+  flight-corridor tracking follows fast kicks (60+ km/h) at 30-60 FPS on CPU.
+- Camera-distance-independent rest arming & kick trigger, jump-gate glitch
+  rejection, robust median peak speed, 0-100 score with sub-scores, speed word,
+  coaching tip, hype overlay, CSV + PNGs.
+- Supports local camera indices (MJPG preferred) and IP/RTSP URLs via --camera.
 
 No GPU, no heavy models, no video uploads, no Gradio/web server, and strictly
 football penalties only (no cricket / LBW features).
@@ -12,8 +23,8 @@ requirements.txt:
     opencv-contrib-python>=4.8.0   # Needed for CSRT tracker (cv2.legacy.TrackerCSRT_create)
     numpy>=1.24.0
     # Note: Plain opencv-python>=4.8.0 also works; BallTracker automatically falls back
-    # to its built-in HSV colour-histogram + CamShift / HSV-mask tracker built from
-    # the clicked region.
+    # to its built-in HSV colour-histogram + CamShift / motion-corridor tracker built
+    # from the clicked region.
 """
 
 from __future__ import annotations
@@ -22,13 +33,15 @@ import argparse
 import csv
 import math
 import os
+import statistics
 import sys
 import threading
 import time
+import traceback
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Deque, List, Optional, Tuple
+from typing import Deque, List, NamedTuple, Optional, Tuple, Union
 
 try:
     import cv2
@@ -48,43 +61,67 @@ CONFIG = {
     # --- Camera & Display ---
     "CAMERA_WIDTH": 1280,
     "CAMERA_HEIGHT": 720,
-    "CAMERA_PREFERRED_FPS": 60,        # Requests 60 FPS first, falls back to 30 FPS
+    "CAMERA_PREFERRED_FPS": 60,        # Requests 60 FPS first (after MJPG), falls back to 30 FPS
     "CAMERA_FALLBACK_FPS": 30,
     "CAMERA_READ_TIMEOUT_SEC": 2.0,    # Show error screen if stream stalls this long
+    "CAMERA_AUTO_RETRY_SEC": 3.0,      # Automatic recovery retry interval after camera failure/stall
     "CAMERA_MAX_CONSECUTIVE_FAILS": 15,
-    "CAMERA_SCAN_MAX_INDEX": 5,        # --list-cameras checks indices 0..5
+    "CAMERA_SCAN_MAX_INDEX": 5,        # --list-cameras checks indices 0..CAMERA_SCAN_MAX_INDEX
+    "LOW_FPS_WARNING_THRESHOLD": 25.0, # Show always-visible warning if measured camera FPS < 25
+    "LOW_FPS_WARMUP_SEC": 1.5,         # Wait briefly after stream opens before triggering low-FPS warning
     "WINDOW_NAME": "Football Penalty Booth",
     "ERROR_FRAME_WIDTH": 1280,
     "ERROR_FRAME_HEIGHT": 720,
 
-    # --- Ball Tracking (Click or Drag Box) & Velocity Prediction ---
+    # --- Ball Tracking (Downscaled CSRT + Motion/Colour Corridor + CamShift) ---
+    "TRACK_WIDTH": 640,                # Downscaled frame width used for tracking (coords scaled back)
+    "TRACK_HEIGHT": 360,               # Downscaled frame height used for tracking
     "TRAIL_MAX_SAMPLES": 60,           # Rolling deque of recent ball samples
-    "BALL_INIT_RADIUS_PX": 24,         # Fallback radius around a single click
+    "BALL_INIT_RADIUS_PX": 24,         # Fallback radius around a single click (full-res px)
     "MIN_BALL_RADIUS_PX": 8,
     "MAX_BALL_RADIUS_PX": 85,
     "RADIUS_EMA_ALPHA": 0.25,          # Smoothing for apparent ball radius
     "LOST_PREDICT_TRIGGER_FRAMES": 8,  # After >8 missed detections, coast on constant velocity
     "LOST_PREDICT_WINDOW_FRAMES": 6,   # Predict for this many frames before marking ball lost
     "PREDICT_VELOCITY_DAMPING": 0.96,  # Gentle velocity decay per predicted frame
-    "HSV_HUE_MARGIN": 18,              # HSV mask margins around clicked/boxed ball region
-    "HSV_SAT_MARGIN": 55,
-    "HSV_VAL_MARGIN": 65,
-    "CAMSHIFT_SEARCH_PADDING_PX": 55,  # Local ROI padding around predicted ball centre
+    "HSV_HUE_MARGIN": 18,              # HSV hue margin around coloured ball (supports red 0/179 wrap)
+    "HSV_SAT_MARGIN": 55,              # HSV saturation margin around clicked/boxed ball region
+    "HSV_VAL_MARGIN": 65,              # HSV value margin around clicked/boxed ball region
+    "WHITE_BALL_MAX_SAT": 45.0,        # Balls with median S below this ignore hue (full H 0..179)
+    "CSRT_MIN_COLOUR_MATCH_RATIO": 0.14,  # Min fraction of ball-colour pixels inside CSRT box
+    "MOTION_DIFF_THRESHOLD": 22,       # Frame-difference grayscale threshold for fast flight search
+    "FLIGHT_CORRIDOR_PAD_RADII": 3.5,  # Lateral padding around predicted flight path (in ball radii)
+    "FLIGHT_CORRIDOR_LOOKAHEAD": 1.8,  # Lookahead multiplier along predicted displacement v*dt
+    "LAUNCH_SEARCH_RADII": 8.0,        # Radial motion+colour search around last spot on sudden kick
+    "FAST_FLIGHT_SPEED_RADII_S": 6.0,  # Above this speed (radii/s), prioritise motion+colour corridor
+    "CAMSHIFT_SEARCH_PADDING_PX": 55,  # Base local ROI padding around predicted ball centre (full-res)
 
-    # --- Kick Arming & Timeout ---
-    "REST_SPEED_PX_S": 35.0,           # Speed below this counts as stationary
-    "REST_HOLD_SEC": 1.0,              # Ball must stay still for 1.0 s before arming
-    "KICK_SPEED_PX_S": 180.0,          # Launch speed threshold (READY -> TRACKING)
+    # --- Jump Gate & Speed Sanity Checks ---
+    "MAX_REALISTIC_SPEED_KMH": 150.0,  # Hard realistic upper cap on reported shot speed (km/h)
+    "PEAK_SPEED_TOP_N": 3,             # Robust peak speed = median of top N speed readings
+    "JUMP_GATE_MIN_PX": 55.0,          # Minimum allowed single-frame jump distance (full-res px)
+    "JUMP_GATE_RADII_MARGIN": 3.5,     # Extra margin in ball radii for jump-gate tolerance
+    "JUMP_GATE_VEL_FRAC": 0.75,        # Allowed deviation fraction of v*dt during steady flight
+    "JUMP_GATE_SPEED_SLACK": 1.25,     # Multiplier on MAX_REALISTIC_SPEED_KMH for single-frame step cap
+    "JUMP_GATE_FALLBACK_RADII_S": 28.0,# Fallback max speed (radii/s) if goal scale not yet set
+
+    # --- Kick Arming & Detection (in ball-radii so camera distance does not matter) ---
+    "SPEED_SMOOTH_WINDOW": 5,          # Number of recent frames used to smooth ball speed
+    "REST_SPEED_RADII_S": 2.5,         # Smoothed speed <= 2.5 radii/s counts as resting
+    "REST_HYSTERESIS_RADII_S": 4.0,    # Before armed, only reset rest timer if speed > 4.0 radii/s
+    "REST_HOLD_SEC": 1.0,              # Ball must stay resting for 1.0 s before arming
+    "KICK_DISPLACEMENT_RADII": 1.5,    # Once armed, moving >= 1.5 radii from rest spot triggers kick
+    "KICK_SPEED_RADII_S": 9.0,         # Secondary high-speed trigger while armed (radii/s)
     "KICK_TIMEOUT_SEC": 4.0,           # No crossing within 4.0 s -> MISS
 
     # --- Goal-Line Geometry & Crossing Detection ---
     "DEFAULT_GOAL_WIDTH_M": 2.0,       # Real distance in metres between the two posts (--goal-width)
-    "OPENING_T_TOLERANCE": 0.04,       # Small tolerance at segment ends A and B
+    "FORCE_TWO_POST_MODE": True,       # Always treat the two clicks as left post -> right post (no OVER)
+    "GOAL_LEFT_CORNER_MAX_T": 0.30,    # Crossing t <= 0.30 -> Left corner
+    "GOAL_RIGHT_CORNER_MIN_T": 0.70,   # Crossing t >= 0.70 -> Right corner
+    "OPENING_T_TOLERANCE": 0.04,       # Small tolerance at post ends A and B
     "GOAL_LINE_AREA_PX": 65.0,         # Proximity to x=0 line treated as WIDE on timeout
     "NET_OCCLUSION_DIST_PX": 80.0,     # Ball lost approaching opening -> probable crossing
-    "FORCE_TWO_POST_MODE": False,      # Set True to force horizontal two-post mode if camera angle causes vertical misclassification
-    "PLACEMENT_LEFT_CORNER_MAX_T": 0.30,   # Position t <= 0.30 along line is Left corner
-    "PLACEMENT_RIGHT_CORNER_MIN_T": 0.70,  # Position t >= 0.70 along line is Right corner
 
     # --- Simple 0-100 Score Weights & Thresholds (tune freely) ---
     # 1) Outcome sub-score (0..100)
@@ -109,30 +146,25 @@ CONFIG = {
     # Guarantee that a MISS always finishes strictly below 40
     "SCORE_MISS_MAX_FINAL": 39,
 
-    # --- Speed Descriptor Bands ---
+    # --- Result Screen Speed Bands, Titles, Tips & Optional Daily Rank ---
+    # Speed bands: (upper_kmh_exclusive, label); speeds >= last edge use SPEED_BAND_TOP_WORD
     "SPEED_BANDS": [
-        (35.0, "Gentle"),              # Speed < 35 km/h
-        (55.0, "Solid"),               # 35 <= Speed < 55 km/h
-        (75.0, "Powerful"),            # 55 <= Speed < 75 km/h
-        (float("inf"), "Rocket"),      # Speed >= 75 km/h
+        (35.0, "Gentle"),               # Under 35 km/h
+        (55.0, "Solid"),                # 35 to under 55 km/h
+        (75.0, "Powerful"),             # 55 to under 75 km/h
     ],
-
-    # --- Outcome-based Rank Titles ---
-    "RANK_TITLE_WIDE": "SO CLOSE",      # Title for WIDE outcome
-    "RANK_TITLE_MISS": "TRY AGAIN",     # Title for MISS outcome
-
-    # --- Coaching Tips for Result Screen ---
-    "TIP_HIGH_SCORE_THRESHOLD": 75,     # Threshold for GOAL where both Power & Accuracy sub-scores are high
-    "TIPS": {
-        "WIDE": "Point your standing foot at your target and keep your head still.",
-        "MISS": "Try again: pick your corner before the run-up and aim inside the posts.",
-        "GOAL_LOW_POWER": "Strike through the middle of the ball and follow through.",
-        "GOAL_LOW_ACCURACY": "Aim for the corners. The keeper covers the middle.",
-        "GOAL_HIGH_PERFORMANCE": "Now go for the very corner for the maximum score.",
-    },
-
-    # --- Daily Rank Tracking ---
-    "SHOW_RANK_TODAY": False,           # When True, shows '#N of M today' on GOAL results
+    "SPEED_BAND_TOP_WORD": "Rocket",    # 75 km/h and above
+    "TITLE_WIDE": "SO CLOSE",           # Rank title shown for WIDE outcomes
+    "TITLE_MISS": "TRY AGAIN",          # Rank title shown for MISS outcomes
+    "TIP_HIGH_SCORE_THRESHOLD": 75.0,   # GOAL tip switches to max-score tip when Power & Accuracy >= this
+    "RESULT_TIPS": [                    # Editable tip strings keyed by outcome/strength rule
+        ("WIDE", "Point your standing foot at your target and keep your head still."),
+        ("MISS", "Try again: pick your corner before the run-up and aim inside the posts."),
+        ("GOAL_POWER", "Strike through the middle of the ball and follow through."),
+        ("GOAL_ACCURACY", "Aim for the corners. The keeper covers the middle."),
+        ("GOAL_BOTH_HIGH", "Now go for the very corner for the maximum score."),
+    ],
+    "SHOW_RANK_TODAY": False,           # If True, show "#N of M today" on GOAL result screens
 
     # --- Hype Result Screen & Outputs ---
     "RESULT_OVERLAY_DURATION_SEC": 6.0, # Full-frame hype screen duration & GOAL border pulse
@@ -158,54 +190,35 @@ class BallSample:
 
 @dataclass
 class CrossingResult:
-    verdict: str                                 # "GOAL", "WIDE", "OVER", or "MISS"
+    verdict: str                                 # "GOAL", "WIDE", or "MISS"
     crossing_point: Optional[Tuple[float, float]]
-    t_along_line: Optional[float]                # 0.0 = point A, 1.0 = point B
+    t_along_line: Optional[float]                # 0.0 = left post (A), 1.0 = right post (B)
     detail_label: str                            # Short corner/location label for result screen
 
 
-class ScoreResult(int):
-    """
-    Subclass of int that carries the three sub-scores (Outcome, Power, Accuracy/Placement)
-    while remaining fully backward compatible with int comparisons, hashing, and formatting.
-    Supports 4-element unpacking: final_score, outcome, power, placement = res
-    """
-    outcome: int
-    power: int
-    accuracy: int
-    placement: int
-
-    def __new__(cls, val: int, outcome: float, power: float, accuracy: float) -> "ScoreResult":
-        obj = super().__new__(cls, val)
-        obj.outcome = int(round(outcome))
-        obj.power = int(round(power))
-        obj.accuracy = int(round(accuracy))
-        obj.placement = obj.accuracy
-        return obj
-
-    def __iter__(self):
-        return iter((int(self), self.outcome, self.power, self.accuracy))
-
-    def __getitem__(self, index: int) -> int:
-        return (int(self), self.outcome, self.power, self.accuracy)[index]
-
-    def __len__(self) -> int:
-        return 4
+class ScoreBreakdown(NamedTuple):
+    final: int
+    outcome: float
+    power: float
+    accuracy: float
 
 
 @dataclass
 class PenaltyRecord:
     timestamp_iso: str
-    result: str                                  # "GOAL", "WIDE", "OVER", or "MISS"
+    result: str                                  # "GOAL", "WIDE", or "MISS"
     speed_kmh: float
     score: int
     rank_title: str
     detail_line: str
     crossing_point: Optional[Tuple[float, float]]
     trail: List[Tuple[float, float]]
-    sub_scores: Tuple[int, int, int] = (0, 0, 0) # Outcome, Power, Accuracy/Placement (0-100)
-    tip: str = ""                                # Short coaching tip line
-    rank_today: str = ""                         # Optional daily rank string (e.g. '#2 of 10 today')
+    outcome_score: float = 0.0
+    power_score: float = 0.0
+    accuracy_score: float = 0.0
+    speed_word: str = ""
+    tip_line: str = ""
+    rank_today_text: str = ""
 
 
 def _draw_text(
@@ -252,64 +265,105 @@ def _draw_centered_box_text(
     return (x1, y1, x2, y2)
 
 
-def _draw_wrapped_tip(
+def wrap_text_to_lines(text: str, max_chars: int = 56, max_lines: int = 2) -> List[str]:
+    """Wrap short text on word boundaries to at most max_lines lines."""
+    words = text.strip().split()
+    if not words:
+        return []
+    if max_lines <= 1:
+        return [" ".join(words)]
+    lines: List[str] = []
+    curr = words[0]
+    for word in words[1:]:
+        cand = f"{curr} {word}"
+        if len(cand) <= max_chars or len(lines) >= max_lines - 1:
+            curr = cand
+        else:
+            lines.append(curr)
+            curr = word
+    lines.append(curr)
+    if len(lines) > max_lines:
+        lines = lines[: max_lines - 1] + [" ".join(lines[max_lines - 1 :])]
+    return lines
+
+
+def _draw_centered_wrapped_box_text(
     img: "np.ndarray",
     text: str,
     center_y: int,
     scale: float,
-    color: Tuple[int, int, int] = (220, 230, 242),
-    thickness: int = 1,
-    max_width_ratio: float = 0.86,
+    color: Tuple[int, int, int],
+    thickness: int,
+    pad_x: int = 20,
+    pad_y: int = 8,
+    bg_alpha: float = 0.78,
+    font: Optional[int] = None,
+    max_lines: int = 2,
 ) -> None:
-    """Draw a 1- or 2-line tip centered horizontally, guaranteed to fit within frame width."""
-    if not text or cv2 is None:
+    """Draw 1-2 wrapped lines centred horizontally, scaling down if needed to guarantee fit."""
+    if not text.strip():
         return
     h, w = img.shape[:2]
-    face = cv2.FONT_HERSHEY_SIMPLEX
-    max_w = int(w * max_width_ratio)
+    face = cv2.FONT_HERSHEY_SIMPLEX if font is None else font
+    max_text_w = max(80, w - 2 * pad_x - 36)
 
-    words = text.split()
-    (tw, th), _ = cv2.getTextSize(text, face, scale, thickness)
-    if tw <= max_w:
+    # First check if a single line fits at requested scale
+    (tw_single, _), _ = cv2.getTextSize(text, face, scale, thickness)
+    if tw_single <= max_text_w or max_lines <= 1:
         lines = [text]
     else:
-        best_diff = float("inf")
-        best_lines = [text]
-        for i in range(1, len(words)):
-            l1 = " ".join(words[:i])
-            l2 = " ".join(words[i:])
-            w1 = cv2.getTextSize(l1, face, scale, thickness)[0][0]
-            w2 = cv2.getTextSize(l2, face, scale, thickness)[0][0]
-            diff = abs(w1 - w2)
-            if max(w1, w2) <= max_w and diff < best_diff:
-                best_diff = diff
-                best_lines = [l1, l2]
-        if best_diff == float("inf"):
-            mid = max(1, len(words) // 2)
-            best_lines = [" ".join(words[:mid]), " ".join(words[mid:])]
-        lines = best_lines
+        # Estimate target character width and split cleanly into <= 2 balanced lines
+        avg_char_w = max(4.0, tw_single / max(1, len(text)))
+        target_chars = max(16, int(max_text_w / avg_char_w))
+        lines = wrap_text_to_lines(text, max_chars=target_chars, max_lines=max_lines)
+        if len(lines) == 2 and len(lines[1]) > len(lines[0]) * 1.35:
+            # Balance two lines near the midpoint so neither line overflows unnecessarily
+            mid_chars = max(16, (len(text) + 1) // 2 + 4)
+            lines = wrap_text_to_lines(text, max_chars=mid_chars, max_lines=max_lines)
 
-        # Guarantee fit by scaling down if needed
-        for _ in range(6):
-            max_line_w = max(cv2.getTextSize(l, face, scale, thickness)[0][0] for l in lines)
-            if max_line_w > max_w and scale > 0.35:
-                scale *= 0.90
-            else:
-                break
+    # Shrink font scale if the longest line still exceeds available width
+    adj_scale = scale
+    for _ in range(12):
+        widths = [cv2.getTextSize(ln, face, adj_scale, thickness)[0][0] for ln in lines]
+        if max(widths) <= max_text_w or adj_scale <= 0.34:
+            break
+        adj_scale = max(0.34, adj_scale * (max_text_w / max(1, max(widths))) * 0.96)
 
-    line_height = int(th * 1.5 + 4)
-    total_h = len(lines) * line_height
-    start_y = max(th + 6, center_y - total_h // 2 + th)
-    for idx, line in enumerate(lines):
-        (lw, lh), _ = cv2.getTextSize(line, face, scale, thickness)
-        lx = max(12, (w - lw) // 2)
-        ly = start_y + idx * line_height
-        _draw_text(img, line, (lx, ly), scale, color, thickness, font=face)
+    metrics = [cv2.getTextSize(ln, face, adj_scale, thickness) for ln in lines]
+    max_w = max(m[0][0] for m in metrics)
+    line_h = max(m[0][1] for m in metrics)
+    max_base = max(m[1] for m in metrics)
+    line_gap = max(6, int(round(line_h * 0.45)))
+    total_h = len(lines) * line_h + (len(lines) - 1) * line_gap + max_base
+
+    top_y = max(8 + pad_y, min(h - total_h - pad_y - 8, center_y - total_h // 2))
+    x1 = max(8, (w - max_w) // 2 - pad_x)
+    y1 = max(8, top_y - pad_y)
+    x2 = min(w - 8, (w + max_w) // 2 + pad_x)
+    y2 = min(h - 8, top_y + total_h + pad_y)
+
+    overlay = img.copy()
+    cv2.rectangle(overlay, (x1, y1), (x2, y2), (12, 16, 24), -1)
+    cv2.addWeighted(overlay, bg_alpha, img, 1.0 - bg_alpha, 0, img)
+
+    curr_y = top_y + line_h
+    for ln, ((lw, _), _) in zip(lines, metrics):
+        tx = max(x1 + 6, (w - lw) // 2)
+        cv2.putText(img, ln, (tx, curr_y), face, adj_scale, color, thickness, cv2.LINE_AA)
+        curr_y += line_h + line_gap
 
 
 # =============================================================================
-# Helper: List available cameras (--list-cameras)
+# Helper: Parse camera source & list available cameras (--list-cameras)
 # =============================================================================
+def parse_camera_source(raw: str) -> Union[int, str]:
+    """Accept either an integer camera index ('0', '1') or a stream URL (RTSP/HTTP)."""
+    text = str(raw).strip()
+    if text and (text.isdigit() or (text.startswith("-") and text[1:].isdigit())):
+        return int(text)
+    return text
+
+
 def list_available_cameras(max_index: int = CONFIG["CAMERA_SCAN_MAX_INDEX"]) -> List[int]:
     """Probe camera indices 0..max_index and print those that open and deliver frames."""
     if cv2 is None:
@@ -341,7 +395,7 @@ def list_available_cameras(max_index: int = CONFIG["CAMERA_SCAN_MAX_INDEX"]) -> 
                 cap.release()
 
     if not available:
-        print("  No working cameras found in indices 0-5.")
+        print(f"  No working cameras found in indices 0-{max_index}.")
     return available
 
 
@@ -349,75 +403,115 @@ def list_available_cameras(max_index: int = CONFIG["CAMERA_SCAN_MAX_INDEX"]) -> 
 # 1. CameraStream — Threaded live camera reader with non-crashing recovery
 # =============================================================================
 class CameraStream:
-    """Reads live camera frames on a background thread so display stays at 25+ FPS."""
+    """Reads live camera frames on a background thread with MJPG, URL support, and frame IDs."""
 
     ERROR_MESSAGE = "Camera failed to open. Check the cable or camera index."
 
-    def __init__(self, camera_index: int) -> None:
-        self.camera_index = camera_index
+    def __init__(self, camera_source: Union[int, str]) -> None:
+        self.camera_source: Union[int, str] = camera_source
         self._cap: Optional["cv2.VideoCapture"] = None
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._latest_frame: Optional["np.ndarray"] = None
         self._latest_timestamp: float = 0.0
+        self._frame_id: int = 0
         self._fps_estimate: float = 0.0
+        self._started_at: float = 0.0
         self._failed: bool = False
         self._reported_error: bool = False
+        self._last_retry_attempt: float = 0.0
 
     def start(self) -> bool:
-        """Open camera and start background reader thread without raising."""
+        """Open camera (index or URL) and start background reader thread without raising."""
         self.stop()
-        self._stop_event.clear()
-        self._failed = False
-        self._reported_error = False
-        self._latest_frame = None
-        self._latest_timestamp = 0.0
+        self._stop_event = threading.Event()
+        now = time.perf_counter()
+        self._last_retry_attempt = now
+        with self._lock:
+            self._failed = False
+            self._reported_error = False
+            self._latest_frame = None
+            self._latest_timestamp = 0.0
+            self._fps_estimate = 0.0
+            self._started_at = now
 
-        cap = self._open_capture(self.camera_index)
+        cap = self._open_capture(self.camera_source)
         if cap is None:
             self._mark_failed()
             return False
 
         self._cap = cap
-        self._thread = threading.Thread(target=self._capture_loop, daemon=True)
+        stop_ev = self._stop_event
+        self._thread = threading.Thread(
+            target=self._capture_loop, args=(cap, stop_ev), daemon=True
+        )
         self._thread.start()
         return True
 
     def retry(self) -> bool:
-        """Re-attempt camera open when operator presses 'r'."""
-        print(f"Retrying camera index {self.camera_index}...")
+        """Re-attempt camera open when operator presses 'r' or auto-retry triggers."""
+        print(f"Retrying camera source {self.camera_source}...")
         return self.start()
 
+    def maybe_auto_retry(self, now: float) -> bool:
+        """Periodically retry opening the camera after a failure or >2 s stall."""
+        with self._lock:
+            is_failed = self._failed
+        if not is_failed:
+            return False
+        if (now - self._last_retry_attempt) < float(CONFIG["CAMERA_AUTO_RETRY_SEC"]):
+            return False
+        return self.retry()
+
     def stop(self) -> None:
+        """Signal reader thread to exit; never release VideoCapture while thread is in cap.read()."""
         self._stop_event.set()
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=1.5)
+        thread = self._thread
         self._thread = None
-        if self._cap is not None:
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.5)
+        # Only release here if the worker thread was never started; otherwise the
+        # worker thread owns `cap` and releases it in its own finally block.
+        if thread is None and self._cap is not None:
             try:
                 self._cap.release()
             except Exception:
                 pass
-            self._cap = None
+        self._cap = None
 
-    def read(self) -> Tuple[bool, Optional["np.ndarray"], float]:
-        """Return (ok, frame_copy, timestamp) immediately without blocking on camera I/O."""
+    def read(self) -> Tuple[bool, Optional["np.ndarray"], float, int]:
+        """Return (ok, frame_copy, timestamp, frame_id) immediately without blocking on camera I/O."""
         now = time.perf_counter()
         with self._lock:
             if self._failed or self._latest_frame is None:
-                return False, None, now
+                return False, None, now, self._frame_id
             if (now - self._latest_timestamp) > CONFIG["CAMERA_READ_TIMEOUT_SEC"]:
                 self._failed = True
+                self._last_retry_attempt = now - float(CONFIG["CAMERA_AUTO_RETRY_SEC"])
                 if not self._reported_error:
                     print(self.ERROR_MESSAGE)
                     self._reported_error = True
-                return False, None, now
-            return True, self._latest_frame.copy(), self._latest_timestamp
+                return False, None, now, self._frame_id
+            return True, self._latest_frame.copy(), self._latest_timestamp, self._frame_id
 
     @property
     def fps(self) -> float:
         return self._fps_estimate
+
+    @property
+    def uptime_sec(self) -> float:
+        if self._started_at <= 0.0:
+            return 0.0
+        return max(0.0, time.perf_counter() - self._started_at)
+
+    @property
+    def is_low_fps(self) -> bool:
+        return (
+            not self._failed
+            and self.uptime_sec >= float(CONFIG["LOW_FPS_WARMUP_SEC"])
+            and 0.0 < self._fps_estimate < float(CONFIG["LOW_FPS_WARNING_THRESHOLD"])
+        )
 
     def _mark_failed(self) -> None:
         with self._lock:
@@ -427,22 +521,30 @@ class CameraStream:
             print(self.ERROR_MESSAGE)
             self._reported_error = True
 
-    def _open_capture(self, index: int) -> Optional["cv2.VideoCapture"]:
-        backends = [cv2.CAP_DSHOW, cv2.CAP_ANY] if sys.platform.startswith("win") else [cv2.CAP_ANY]
+    def _open_capture(self, source: Union[int, str]) -> Optional["cv2.VideoCapture"]:
+        is_url = isinstance(source, str)
+        if is_url:
+            backends = [cv2.CAP_FFMPEG, cv2.CAP_ANY] if hasattr(cv2, "CAP_FFMPEG") else [cv2.CAP_ANY]
+        else:
+            backends = [cv2.CAP_DSHOW, cv2.CAP_ANY] if sys.platform.startswith("win") else [cv2.CAP_ANY]
+
         for backend in backends:
             cap = None
             try:
-                cap = cv2.VideoCapture(index, backend)
+                cap = cv2.VideoCapture(source, backend)
                 if not cap.isOpened():
                     cap.release()
                     continue
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                cap.set(cv2.CAP_PROP_FRAME_WIDTH, CONFIG["CAMERA_WIDTH"])
-                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CONFIG["CAMERA_HEIGHT"])
-                cap.set(cv2.CAP_PROP_FPS, CONFIG["CAMERA_PREFERRED_FPS"])
-                reported_fps = cap.get(cv2.CAP_PROP_FPS)
-                if reported_fps <= 0 or reported_fps < 20:
-                    cap.set(cv2.CAP_PROP_FPS, CONFIG["CAMERA_FALLBACK_FPS"])
+                if not is_url:
+                    # Request MJPG BEFORE width, height, and FPS to avoid DirectShow YUY2 10-FPS cap
+                    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, CONFIG["CAMERA_WIDTH"])
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CONFIG["CAMERA_HEIGHT"])
+                    cap.set(cv2.CAP_PROP_FPS, CONFIG["CAMERA_PREFERRED_FPS"])
+                    reported_fps = cap.get(cv2.CAP_PROP_FPS)
+                    if reported_fps <= 0 or reported_fps < 20:
+                        cap.set(cv2.CAP_PROP_FPS, CONFIG["CAMERA_FALLBACK_FPS"])
 
                 ok, frame = cap.read()
                 if ok and frame is not None and frame.size > 0:
@@ -450,6 +552,7 @@ class CameraStream:
                     with self._lock:
                         self._latest_frame = frame
                         self._latest_timestamp = now
+                        self._frame_id += 1
                     return cap
                 cap.release()
             except Exception:
@@ -460,47 +563,266 @@ class CameraStream:
                         pass
         return None
 
-    def _capture_loop(self) -> None:
+    def _capture_loop(self, cap: "cv2.VideoCapture", stop_event: threading.Event) -> None:
         fails = 0
         win_start = time.perf_counter()
         win_frames = 0
-        while not self._stop_event.is_set():
-            if self._cap is None:
-                self._mark_failed()
-                return
-            try:
-                ok, frame = self._cap.read()
-            except Exception:
-                ok, frame = False, None
+        try:
+            while not stop_event.is_set():
+                try:
+                    ok, frame = cap.read()
+                except Exception:
+                    ok, frame = False, None
 
-            now = time.perf_counter()
-            if ok and frame is not None and frame.size > 0:
-                fails = 0
-                win_frames += 1
-                if (now - win_start) >= 0.5:
-                    self._fps_estimate = win_frames / (now - win_start)
-                    win_frames = 0
-                    win_start = now
-                with self._lock:
-                    self._latest_frame = frame
-                    self._latest_timestamp = now
-            else:
-                fails += 1
-                if fails >= CONFIG["CAMERA_MAX_CONSECUTIVE_FAILS"]:
-                    self._mark_failed()
-                    return
-                time.sleep(0.01)
+                now = time.perf_counter()
+                if ok and frame is not None and frame.size > 0:
+                    fails = 0
+                    win_frames += 1
+                    elapsed = now - win_start
+                    if elapsed >= 0.5:
+                        self._fps_estimate = win_frames / elapsed
+                        win_frames = 0
+                        win_start = now
+                    with self._lock:
+                        self._latest_frame = frame
+                        self._latest_timestamp = now
+                        self._frame_id += 1
+                else:
+                    fails += 1
+                    if fails >= CONFIG["CAMERA_MAX_CONSECUTIVE_FAILS"]:
+                        self._mark_failed()
+                        return
+                    time.sleep(0.01)
+        finally:
+            try:
+                cap.release()
+            except Exception:
+                pass
+
 
 
 # =============================================================================
-# 2. BallTracker — Click or box-select the ball (CSRT + HSV/CamShift fallback)
+# 2. Pure-Python Tracking & Kick-Detection Helpers (unit-tested in --selftest)
+# =============================================================================
+def compute_hsv_ranges(
+    med_h: float,
+    med_s: float,
+    med_v: float,
+    hue_margin: Optional[int] = None,
+    sat_margin: Optional[int] = None,
+    val_margin: Optional[int] = None,
+    white_max_sat: Optional[float] = None,
+) -> Tuple[bool, List[Tuple[Tuple[int, int, int], Tuple[int, int, int]]]]:
+    """
+    Build 1 or 2 HSV (lower, upper) bounds for the clicked/boxed ball.
+    - White / low-saturation balls (med_s < WHITE_BALL_MAX_SAT): do NOT restrict
+      Hue (use full 0..179), gate only on low S and V margin.
+    - Coloured balls whose Hue +/- margin wraps past 0 or 179 (red balls): return
+      TWO Hue ranges covering both ends of the 0..179 circle.
+    Returns (is_low_sat_white, list_of_(lower_tuple, upper_tuple)).
+    """
+    h_m = int(CONFIG["HSV_HUE_MARGIN"] if hue_margin is None else hue_margin)
+    s_m = int(CONFIG["HSV_SAT_MARGIN"] if sat_margin is None else sat_margin)
+    v_m = int(CONFIG["HSV_VAL_MARGIN"] if val_margin is None else val_margin)
+    w_sat = float(CONFIG["WHITE_BALL_MAX_SAT"] if white_max_sat is None else white_max_sat)
+
+    v_lo = max(0, int(round(med_v - v_m)))
+    v_hi = min(255, int(round(med_v + v_m)))
+
+    if med_s < w_sat:
+        s_hi = min(255, max(int(round(w_sat)), int(round(med_s + s_m))))
+        return True, [((0, 0, v_lo), (179, s_hi, v_hi))]
+
+    s_lo = max(15, int(round(med_s - s_m)))
+    s_hi = min(255, int(round(med_s + s_m)))
+    h_center = float(med_h) % 180.0
+    h_lo = int(round(h_center - h_m))
+    h_hi = int(round(h_center + h_m))
+
+    if h_lo < 0:
+        return False, [
+            ((0, s_lo, v_lo), (min(179, h_hi), s_hi, v_hi)),
+            ((max(0, 180 + h_lo), s_lo, v_lo), (179, s_hi, v_hi)),
+        ]
+    if h_hi > 179:
+        return False, [
+            ((max(0, h_lo), s_lo, v_lo), (179, s_hi, v_hi)),
+            ((0, s_lo, v_lo), (min(179, h_hi - 180), s_hi, v_hi)),
+        ]
+    return False, [((h_lo, s_lo, v_lo), (h_hi, s_hi, v_hi))]
+
+
+def compute_robust_peak_speed_kmh(speeds_kmh: List[float]) -> float:
+    """
+    Robust peak shot speed: median of the top N positive readings (resists single-frame
+    tracker spikes), capped at CONFIG['MAX_REALISTIC_SPEED_KMH'].
+    """
+    valid = [float(s) for s in speeds_kmh if math.isfinite(s) and s > 0.0]
+    if not valid:
+        return 0.0
+    top_n = max(1, int(CONFIG["PEAK_SPEED_TOP_N"]))
+    top_vals = sorted(valid, reverse=True)[:top_n]
+    robust_kmh = float(statistics.median(top_vals))
+    return min(float(CONFIG["MAX_REALISTIC_SPEED_KMH"]), max(0.0, robust_kmh))
+
+
+def passes_jump_gate(
+    prev_xy: Tuple[float, float],
+    vx: float,
+    vy: float,
+    dt: float,
+    cand_xy: Tuple[float, float],
+    ball_radius: float,
+    max_speed_px_s: Optional[float] = None,
+    in_flight: bool = False,
+) -> bool:
+    """
+    Reject tracker detections that teleport unrealistically far from the predicted
+    position so a tracker glitch cannot jump across the goal line and trigger a
+    false GOAL.
+    """
+    dt_clamped = max(1e-3, min(0.25, float(dt)))
+    r = max(float(CONFIG["MIN_BALL_RADIUS_PX"]), float(ball_radius))
+    pred_x = prev_xy[0] + vx * dt_clamped
+    pred_y = prev_xy[1] + vy * dt_clamped
+
+    step_px = math.hypot(cand_xy[0] - prev_xy[0], cand_xy[1] - prev_xy[1])
+    pred_err_px = math.hypot(cand_xy[0] - pred_x, cand_xy[1] - pred_y)
+    prev_speed = math.hypot(vx, vy)
+
+    min_px = float(CONFIG["JUMP_GATE_MIN_PX"])
+    radii_margin = float(CONFIG["JUMP_GATE_RADII_MARGIN"]) * r
+
+    # 1. Hard physical single-frame step bound (cannot move faster than MAX_REALISTIC_SPEED_KMH)
+    if max_speed_px_s is not None and max_speed_px_s > 0.0:
+        abs_step_limit = max(
+            min_px,
+            max_speed_px_s * dt_clamped * float(CONFIG["JUMP_GATE_SPEED_SLACK"]) + radii_margin,
+        )
+    else:
+        abs_step_limit = max(
+            min_px,
+            float(CONFIG["JUMP_GATE_FALLBACK_RADII_S"]) * r * dt_clamped + radii_margin,
+        )
+    if step_px > abs_step_limit:
+        return False
+
+    # 2. Trajectory-consistency bound once ball already has established velocity in flight
+    if in_flight and prev_speed >= float(CONFIG["REST_HYSTERESIS_RADII_S"]) * r:
+        pred_limit = max(
+            min_px,
+            radii_margin + prev_speed * dt_clamped * float(CONFIG["JUMP_GATE_VEL_FRAC"]),
+        )
+        if pred_err_px > pred_limit:
+            return False
+
+    return True
+
+
+class KickTriggerDetector:
+    """
+    Camera-distance-independent arming and kick-launch detector.
+    - Smooths speed over SPEED_SMOOTH_WINDOW frames and expresses speed in ball-radii/s.
+    - Uses hysteresis (REST_SPEED_RADII_S enter / REST_HYSTERESIS_RADII_S exit) during
+      the 1.0 s rest hold so tracker jitter at 30/60 FPS does not block arming.
+    - Once armed, NEVER disarms on moderate speed readings; triggers a kick as soon as
+      the ball moves >= KICK_DISPLACEMENT_RADII (~1.5) ball radii from its resting spot
+      (or exceeds KICK_SPEED_RADII_S).
+    """
+
+    def __init__(self) -> None:
+        self._speed_window: Deque[float] = deque(maxlen=max(1, int(CONFIG["SPEED_SMOOTH_WINDOW"])))
+        self.rest_start: Optional[float] = None
+        self.rest_anchor: Optional[Tuple[float, float]] = None
+        self.is_armed: bool = False
+        self.smoothed_speed_radii_s: float = 0.0
+
+    def reset(self) -> None:
+        self._speed_window.clear()
+        self.rest_start = None
+        self.rest_anchor = None
+        self.is_armed = False
+        self.smoothed_speed_radii_s = 0.0
+
+    def update(
+        self,
+        x: float,
+        y: float,
+        radius: float,
+        speed_px_s: float,
+        timestamp: float,
+    ) -> Tuple[str, float]:
+        """
+        Process one ball sample while in READY state.
+        Returns (event, hold_elapsed_sec) where event is one of:
+          - "KICK"    : ball launched -> transition READY -> TRACKING
+          - "ARMED"   : ball is armed and waiting for kick
+          - "HOLDING" : ball is resting and counting up toward REST_HOLD_SEC
+          - "MOVING"  : ball moved before finishing rest hold
+        """
+        r = max(1.0, float(radius))
+        speed_radii_s = max(0.0, float(speed_px_s)) / r
+        self._speed_window.append(speed_radii_s)
+        smooth_r_s = float(statistics.median(self._speed_window))
+        self.smoothed_speed_radii_s = smooth_r_s
+
+        kick_disp_px = float(CONFIG["KICK_DISPLACEMENT_RADII"]) * r
+        kick_speed_r_s = float(CONFIG["KICK_SPEED_RADII_S"])
+        rest_enter_r_s = float(CONFIG["REST_SPEED_RADII_S"])
+        rest_exit_r_s = max(rest_enter_r_s, float(CONFIG["REST_HYSTERESIS_RADII_S"]))
+        rest_hold_sec = float(CONFIG["REST_HOLD_SEC"])
+
+        if self.is_armed:
+            # Once armed, do NOT disarm on moderate speed readings.
+            if self.rest_anchor is None:
+                self.rest_anchor = (x, y)
+            disp_px = math.hypot(x - self.rest_anchor[0], y - self.rest_anchor[1])
+            if disp_px >= kick_disp_px or smooth_r_s >= kick_speed_r_s or speed_radii_s >= kick_speed_r_s * 1.35:
+                return "KICK", rest_hold_sec
+            return "ARMED", rest_hold_sec
+
+        # Not armed yet: apply hysteresis so jitter spikes don't reset rest timer
+        if self.rest_start is None:
+            if smooth_r_s <= rest_enter_r_s:
+                self.rest_start = timestamp
+                self.rest_anchor = (x, y)
+                return "HOLDING", 0.0
+            return "MOVING", 0.0
+
+        # Currently counting rest hold: reset only if exceeding hysteresis threshold or moved > kick_disp
+        disp_px = (
+            math.hypot(x - self.rest_anchor[0], y - self.rest_anchor[1])
+            if self.rest_anchor is not None
+            else 0.0
+        )
+        if smooth_r_s > rest_exit_r_s or disp_px >= kick_disp_px:
+            self.rest_start = None
+            self.rest_anchor = None
+            return "MOVING", 0.0
+
+        held = max(0.0, timestamp - self.rest_start)
+        if held >= rest_hold_sec:
+            self.is_armed = True
+            self.rest_anchor = (x, y)
+            return "ARMED", held
+        return "HOLDING", held
+
+
+# =============================================================================
+# 2b. BallTracker — Downscaled CSRT + Colour Verification + Flight Corridor
 # =============================================================================
 class BallTracker:
     """
     Single-object tracker locked strictly to the ball clicked or boxed by the operator.
-    Uses CSRT (from opencv-contrib-python) when available, otherwise falls back to
-    an HSV colour-histogram + CamShift / HSV-mask tracker built from that region.
-    Ignores people, legs, and other moving objects outside the locked target.
+    - Runs tracking on a downscaled copy (e.g. 640x360) and scales coordinates back
+      to full resolution for fast CPU performance.
+    - Verifies every CSRT box against the learned ball colour model so CSRT cannot
+      silently lock onto an empty background.
+    - Once a kick starts (or on sudden launch dropout), searches along the predicted
+      flight corridor using frame differencing + ball colour model to track 60+ km/h
+      shots (2.5+ diameters/frame).
+    - Preserves the operator's selected radius/box on SPACE re-initialisation and
+      handles both white (hue-free) and red (hue wrap-around) balls.
     """
 
     def __init__(self) -> None:
@@ -512,13 +834,32 @@ class BallTracker:
         self.lost_frames: int = 0
 
         self._csrt = None
+        self._csrt_needs_resync: bool = False
         self._roi_hist: Optional["np.ndarray"] = None
         self._use_sv_hist: bool = False
-        self._hsv_lower: Optional["np.ndarray"] = None
-        self._hsv_upper: Optional["np.ndarray"] = None
+        self._hsv_ranges: List[Tuple["np.ndarray", "np.ndarray"]] = []
         self._smooth_radius: float = float(CONFIG["BALL_INIT_RADIUS_PX"])
+        self._selected_radius: Optional[float] = None
+        self._selected_box_size: Optional[Tuple[int, int]] = None
+        self._prev_gray_small: Optional["np.ndarray"] = None
         self._vx: float = 0.0
         self._vy: float = 0.0
+
+    @staticmethod
+    def _downscale_frame(frame: "np.ndarray") -> Tuple["np.ndarray", float, float, float]:
+        """Downscale frame to CONFIG tracking size; return (small, scale_x, scale_y, r_scale)."""
+        full_h, full_w = frame.shape[:2]
+        target_w = int(CONFIG["TRACK_WIDTH"])
+        target_h = int(CONFIG["TRACK_HEIGHT"])
+        if full_w <= target_w and full_h <= target_h:
+            return frame, 1.0, 1.0, 1.0
+        scale = min(target_w / float(full_w), target_h / float(full_h))
+        tw = max(64, int(round(full_w * scale)))
+        th = max(64, int(round(full_h * scale)))
+        small = cv2.resize(frame, (tw, th), interpolation=cv2.INTER_AREA)
+        sx = full_w / float(tw)
+        sy = full_h / float(th)
+        return small, sx, sy, 0.5 * (sx + sy)
 
     def init(
         self,
@@ -527,46 +868,86 @@ class BallTracker:
         click_y: int,
         timestamp: float,
         bbox: Optional[Tuple[int, int, int, int]] = None,
+        forced_radius: Optional[float] = None,
+        forced_box_size: Optional[Tuple[int, int]] = None,
     ) -> bool:
-        """Initialise tracker from either a single click or a small dragged box (x, y, w, h)."""
-        h, w = frame.shape[:2]
+        """Initialise tracker from either a single click, a dragged box, or preserved size."""
+        full_h, full_w = frame.shape[:2]
+        small, sx, sy, r_scale = self._downscale_frame(frame)
+        sh, sw = small.shape[:2]
+
         if bbox is not None and bbox[2] >= 8 and bbox[3] >= 8:
-            bx0 = max(0, min(w - 8, int(bbox[0])))
-            by0 = max(0, min(h - 8, int(bbox[1])))
-            bw = max(8, min(w - bx0, int(bbox[2])))
-            bh = max(8, min(h - by0, int(bbox[3])))
+            bx0 = max(0, min(full_w - 8, int(bbox[0])))
+            by0 = max(0, min(full_h - 8, int(bbox[1])))
+            bw = max(8, min(full_w - bx0, int(bbox[2])))
+            bh = max(8, min(full_h - by0, int(bbox[3])))
             cx = int(round(bx0 + bw * 0.5))
             cy = int(round(by0 + bh * 0.5))
-            patch_half = max(6, min(28, int(round(min(bw, bh) * 0.35))))
-            est_r, roi_hist, lower, upper = self._learn_ball_appearance(
-                frame, cx, cy, patch_radius=patch_half, forced_radius=0.25 * (bw + bh)
-            )
-            init_box = (bx0, by0, bw, bh)
+            self._selected_box_size = (bw, bh)
+            forced_r_full = 0.25 * (bw + bh)
+        elif forced_box_size is not None and forced_box_size[0] >= 8 and forced_box_size[1] >= 8:
+            bw, bh = int(forced_box_size[0]), int(forced_box_size[1])
+            cx = int(max(4, min(full_w - 5, click_x)))
+            cy = int(max(4, min(full_h - 5, click_y)))
+            bx0 = max(0, min(full_w - 8, int(round(cx - bw * 0.5))))
+            by0 = max(0, min(full_h - 8, int(round(cy - bh * 0.5))))
+            bw = max(8, min(full_w - bx0, bw))
+            bh = max(8, min(full_h - by0, bh))
+            self._selected_box_size = (bw, bh)
+            forced_r_full = forced_radius if forced_radius is not None else 0.25 * (bw + bh)
         else:
-            cx = int(max(4, min(w - 5, click_x)))
-            cy = int(max(4, min(h - 5, click_y)))
-            est_r, roi_hist, lower, upper = self._learn_ball_appearance(frame, cx, cy)
-            x0 = max(0, int(round(cx - est_r)))
-            y0 = max(0, int(round(cy - est_r)))
-            bw = min(w - x0, max(12, int(round(2 * est_r))))
-            bh = min(h - y0, max(12, int(round(2 * est_r))))
-            init_box = (x0, y0, bw, bh)
+            cx = int(max(4, min(full_w - 5, click_x)))
+            cy = int(max(4, min(full_h - 5, click_y)))
+            self._selected_box_size = None
+            forced_r_full = forced_radius
+            bx0 = by0 = bw = bh = 0
 
-        self.initial_radius = float(est_r)
-        self._smooth_radius = float(est_r)
+        cx_s = int(max(2, min(sw - 3, round(cx / sx))))
+        cy_s = int(max(2, min(sh - 3, round(cy / sy))))
+        forced_r_small = (forced_r_full / r_scale) if forced_r_full is not None else None
+        patch_half_s = (
+            max(4, min(18, int(round(min(bw / sx, bh / sy) * 0.35))))
+            if self._selected_box_size is not None
+            else max(5, min(16, int(round((forced_r_small or (CONFIG["BALL_INIT_RADIUS_PX"] / r_scale)) * 0.5))))
+        )
+
+        est_r_s, roi_hist, hsv_ranges = self._learn_ball_appearance(
+            small, cx_s, cy_s, r_scale=r_scale, patch_radius=patch_half_s, forced_radius_small=forced_r_small
+        )
+        est_r_full = max(
+            float(CONFIG["MIN_BALL_RADIUS_PX"]),
+            min(float(CONFIG["MAX_BALL_RADIUS_PX"]), est_r_s * r_scale),
+        )
+        self._selected_radius = est_r_full
+
+        if self._selected_box_size is not None:
+            ix0 = max(0, min(sw - 8, int(round(bx0 / sx))))
+            iy0 = max(0, min(sh - 8, int(round(by0 / sy))))
+            ibw = max(8, min(sw - ix0, int(round(bw / sx))))
+            ibh = max(8, min(sh - iy0, int(round(bh / sy))))
+        else:
+            ix0 = max(0, int(round(cx_s - est_r_s)))
+            iy0 = max(0, int(round(cy_s - est_r_s)))
+            ibw = min(sw - ix0, max(8, int(round(2.0 * est_r_s))))
+            ibh = min(sh - iy0, max(8, int(round(2.0 * est_r_s))))
+        init_box_s = (ix0, iy0, ibw, ibh)
+
+        self.initial_radius = float(est_r_full)
+        self._smooth_radius = float(est_r_full)
         self._roi_hist = roi_hist
-        self._hsv_lower = lower
-        self._hsv_upper = upper
+        self._hsv_ranges = hsv_ranges
+        self._prev_gray_small = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
 
         self._csrt = self._create_csrt()
         if self._csrt is not None:
             try:
-                if self._csrt.init(frame, init_box) is False:
+                if self._csrt.init(small, init_box_s) is False:
                     self._csrt = None
             except Exception:
                 self._csrt = None
+        self._csrt_needs_resync = False
 
-        self.tracker_mode = "CSRT" if self._csrt is not None else "HSV-CamShift"
+        self.tracker_mode = "CSRT-Fast" if self._csrt is not None else "Corridor-HSV"
         self.samples.clear()
         self.lost_frames = 0
         self.is_lost = False
@@ -576,48 +957,175 @@ class BallTracker:
         self.samples.append(BallSample(float(cx), float(cy), self.initial_radius, timestamp))
         return True
 
-    def update(self, frame: "np.ndarray", timestamp: float) -> Optional[BallSample]:
+    def reinit_at_current(self, frame: "np.ndarray", timestamp: float) -> bool:
         """
-        Track only the locked ball. If lost beyond LOST_PREDICT_TRIGGER_FRAMES (8),
-        predict briefly with constant velocity and then mark the ball as lost.
+        Re-initialise the tracker at the ball's current position (e.g. on SPACE)
+        while preserving the operator's originally selected radius or drag box.
+        """
+        if not self.samples:
+            return False
+        last = self.samples[-1]
+        return self.init(
+            frame,
+            int(round(last.x)),
+            int(round(last.y)),
+            timestamp,
+            bbox=None,
+            forced_radius=self._selected_radius if self._selected_radius is not None else self.initial_radius,
+            forced_box_size=self._selected_box_size,
+        )
+
+    def _ball_colour_mask(self, hsv_img: "np.ndarray") -> "np.ndarray":
+        """Apply single- or dual-range HSV mask (supports white hue-free & red wrap-around)."""
+        if not self._hsv_ranges:
+            return np.zeros(hsv_img.shape[:2], dtype=np.uint8)
+        mask = cv2.inRange(hsv_img, self._hsv_ranges[0][0], self._hsv_ranges[0][1])
+        for lo, hi in self._hsv_ranges[1:]:
+            mask = cv2.bitwise_or(mask, cv2.inRange(hsv_img, lo, hi))
+        return mask
+
+    def _csrt_box_has_ball_colour(
+        self, small: "np.ndarray", box_s: Tuple[float, float, float, float]
+    ) -> bool:
+        """Verify that CSRT's returned box actually contains enough ball-coloured pixels."""
+        sh, sw = small.shape[:2]
+        bx, by, bw, bh = box_s
+        x1 = max(0, int(math.floor(bx)))
+        y1 = max(0, int(math.floor(by)))
+        x2 = min(sw, int(math.ceil(bx + bw)))
+        y2 = min(sh, int(math.ceil(by + bh)))
+        if (x2 - x1) < 4 or (y2 - y1) < 4:
+            return False
+        box_hsv = cv2.cvtColor(small[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
+        mask = self._ball_colour_mask(box_hsv)
+        ratio = float(np.count_nonzero(mask)) / float(max(1, mask.size))
+        return ratio >= float(CONFIG["CSRT_MIN_COLOUR_MATCH_RATIO"])
+
+    def _resync_csrt_small(
+        self, small: "np.ndarray", cx_full: float, cy_full: float, r_full: float, sx: float, sy: float, r_scale: float
+    ) -> None:
+        if self._csrt is None:
+            return
+        sh, sw = small.shape[:2]
+        cx_s, cy_s = cx_full / sx, cy_full / sy
+        if self._selected_box_size is not None:
+            bw_s = max(8, int(round(self._selected_box_size[0] / sx)))
+            bh_s = max(8, int(round(self._selected_box_size[1] / sy)))
+        else:
+            r_s = max(4.0, r_full / r_scale)
+            bw_s = bh_s = max(8, int(round(2.0 * r_s)))
+        rx0 = max(0, min(sw - 8, int(round(cx_s - bw_s * 0.5))))
+        ry0 = max(0, min(sh - 8, int(round(cy_s - bh_s * 0.5))))
+        rbw = min(sw - rx0, max(8, bw_s))
+        rbh = min(sh - ry0, max(8, bh_s))
+        new_csrt = self._create_csrt()
+        if new_csrt is not None and rbw >= 8 and rbh >= 8:
+            try:
+                if new_csrt.init(small, (rx0, ry0, rbw, rbh)) is not False:
+                    self._csrt = new_csrt
+                    self._csrt_needs_resync = False
+            except Exception:
+                pass
+
+    def update(
+        self,
+        frame: "np.ndarray",
+        timestamp: float,
+        in_flight: bool = False,
+        max_speed_px_s: Optional[float] = None,
+    ) -> Optional[BallSample]:
+        """
+        Track only the locked ball on a downscaled frame and scale back to full-res.
+        - Validates CSRT output with colour matching and jump gate.
+        - Uses motion + colour flight-corridor search for fast shots (60+ km/h).
+        - Uses real dt in predictions and CamShift.
         """
         if not self.is_initialized:
             return None
 
-        h, w = frame.shape[:2]
-        det: Optional[Tuple[float, float, float]] = None
+        full_h, full_w = frame.shape[:2]
+        small, sx, sy, r_scale = self._downscale_frame(frame)
+        gray_small = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
 
-        if self._csrt is not None:
+        prev = self.samples[-1] if self.samples else None
+        dt = max(1e-3, min(0.15, timestamp - prev.timestamp)) if prev is not None else (1.0 / 30.0)
+        speed_px_s = math.hypot(self._vx, self._vy)
+        fast_flight = in_flight and speed_px_s >= float(CONFIG["FAST_FLIGHT_SPEED_RADII_S"]) * max(1.0, self._smooth_radius)
+
+        det: Optional[Tuple[float, float, float]] = None
+        used_corridor = False
+
+        def _accept_candidate(cand: Optional[Tuple[float, float, float]]) -> Optional[Tuple[float, float, float]]:
+            if cand is None:
+                return None
+            cx_f, cy_f, r_f = cand
+            if not (0.0 <= cx_f < full_w and 0.0 <= cy_f < full_h):
+                return None
+            if not (CONFIG["MIN_BALL_RADIUS_PX"] <= r_f <= CONFIG["MAX_BALL_RADIUS_PX"]):
+                return None
+            if prev is not None and not passes_jump_gate(
+                (prev.x, prev.y),
+                self._vx,
+                self._vy,
+                dt,
+                (cx_f, cy_f),
+                self._smooth_radius,
+                max_speed_px_s=max_speed_px_s,
+                in_flight=in_flight,
+            ):
+                return None
+            return cand
+
+        # 1. During fast flight, search the predicted motion+colour corridor FIRST
+        if fast_flight and prev is not None:
+            cand = self._search_flight_corridor(
+                small, gray_small, dt, sx, sy, r_scale, max_speed_px_s=max_speed_px_s, in_flight=True
+            )
+            det = _accept_candidate(cand)
+            if det is not None:
+                used_corridor = True
+                self._csrt_needs_resync = True
+
+        # 2. Primary CSRT on downscaled frame (verified by ball colour & jump gate)
+        if det is None and self._csrt is not None:
+            if self._csrt_needs_resync and prev is not None:
+                self._resync_csrt_small(small, prev.x, prev.y, self._smooth_radius, sx, sy, r_scale)
             try:
-                ok, box = self._csrt.update(frame)
+                ok, box = self._csrt.update(small)
             except Exception:
                 ok, box = False, (0, 0, 0, 0)
             if ok:
                 bx, by, bw, bh = [float(v) for v in box]
-                cx, cy, r_box = bx + bw * 0.5, by + bh * 0.5, 0.25 * (bw + bh)
-                if (
-                    0 <= cx < w
-                    and 0 <= cy < h
-                    and CONFIG["MIN_BALL_RADIUS_PX"] <= r_box <= CONFIG["MAX_BALL_RADIUS_PX"]
-                ):
-                    det = (cx, cy, r_box)
-        else:
-            det = self._update_hsv_camshift(frame)
+                if self._csrt_box_has_ball_colour(small, (bx, by, bw, bh)):
+                    cx_f = (bx + bw * 0.5) * sx
+                    cy_f = (by + bh * 0.5) * sy
+                    r_f = 0.25 * (bw * sx + bh * sy)
+                    det = _accept_candidate((cx_f, cy_f, r_f))
 
-        # If CSRT drops during rapid motion, try local HSV recovery before predicting
-        if det is None and self._csrt is not None and self.samples:
-            det = self._update_hsv_camshift(frame)
+        # 3. Motion + colour flight/launch corridor fallback (catches fast kicks CSRT drops)
+        if det is None and prev is not None and not fast_flight:
+            cand = self._search_flight_corridor(
+                small, gray_small, dt, sx, sy, r_scale, max_speed_px_s=max_speed_px_s, in_flight=in_flight
+            )
+            det = _accept_candidate(cand)
             if det is not None:
-                dcx, dcy, dr = det
-                rx0, ry0 = max(0, int(dcx - dr)), max(0, int(dcy - dr))
-                rbw, rbh = min(w - rx0, max(12, int(2 * dr))), min(h - ry0, max(12, int(2 * dr)))
-                new_csrt = self._create_csrt()
-                if new_csrt is not None and rbw >= 12 and rbh >= 12:
-                    try:
-                        new_csrt.init(frame, (rx0, ry0, rbw, rbh))
-                        self._csrt = new_csrt
-                    except Exception:
-                        pass
+                used_corridor = True
+                if not in_flight:
+                    self._resync_csrt_small(small, det[0], det[1], det[2], sx, sy, r_scale)
+                else:
+                    self._csrt_needs_resync = True
+
+        # 4. Local HSV-CamShift fallback using real dt
+        if det is None and prev is not None:
+            cand = self._update_hsv_camshift(small, dt, sx, sy, r_scale)
+            det = _accept_candidate(cand)
+            if det is not None and self._csrt is not None:
+                if not in_flight:
+                    self._resync_csrt_small(small, det[0], det[1], det[2], sx, sy, r_scale)
+                else:
+                    self._csrt_needs_resync = True
+
+        self._prev_gray_small = gray_small
 
         # Valid measurement
         if det is not None:
@@ -629,33 +1137,29 @@ class BallTracker:
             speed = self._update_velocity(cx, cy, timestamp)
             sample = BallSample(cx, cy, self._smooth_radius, timestamp, speed, predicted=False)
             self.samples.append(sample)
+            if used_corridor and not in_flight and self._csrt is not None and self._csrt_needs_resync:
+                self._resync_csrt_small(small, cx, cy, self._smooth_radius, sx, sy, r_scale)
             return sample
 
-        # Tracking lost: hold briefly, predict with constant velocity if >8 lost frames, then mark lost
+        # Tracking lost: coast on constant velocity briefly, then mark ball lost
         self.lost_frames += 1
         trigger = int(CONFIG["LOST_PREDICT_TRIGGER_FRAMES"])
         total_budget = trigger + int(CONFIG["LOST_PREDICT_WINDOW_FRAMES"])
 
-        if self.lost_frames <= trigger and self.samples:
-            # Brief 1..8 frame dropout: check if ball stays within search corridor via velocity coast
-            prev = self.samples[-1]
-            dt = max(1e-3, min(0.1, timestamp - prev.timestamp))
+        if self.lost_frames <= trigger and prev is not None:
             px = prev.x + self._vx * dt
             py = prev.y + self._vy * dt
-            if -self._smooth_radius <= px <= w + self._smooth_radius and -self._smooth_radius <= py <= h + self._smooth_radius:
+            if -self._smooth_radius <= px <= full_w + self._smooth_radius and -self._smooth_radius <= py <= full_h + self._smooth_radius:
                 sample = BallSample(px, py, self._smooth_radius, timestamp, math.hypot(self._vx, self._vy), predicted=True)
                 self.samples.append(sample)
                 return sample
 
-        if trigger < self.lost_frames <= total_budget and self.samples:
-            # Lost >8 frames: constant-velocity prediction for a short window before giving up
-            prev = self.samples[-1]
-            dt = max(1e-3, min(0.1, timestamp - prev.timestamp))
+        if trigger < self.lost_frames <= total_budget and prev is not None:
             self._vx *= CONFIG["PREDICT_VELOCITY_DAMPING"]
             self._vy *= CONFIG["PREDICT_VELOCITY_DAMPING"]
             px = prev.x + self._vx * dt
             py = prev.y + self._vy * dt
-            if -self._smooth_radius <= px <= w + self._smooth_radius and -self._smooth_radius <= py <= h + self._smooth_radius:
+            if -self._smooth_radius <= px <= full_w + self._smooth_radius and -self._smooth_radius <= py <= full_h + self._smooth_radius:
                 sample = BallSample(px, py, self._smooth_radius, timestamp, math.hypot(self._vx, self._vy), predicted=True)
                 self.samples.append(sample)
                 return sample
@@ -675,81 +1179,199 @@ class BallTracker:
 
     def _learn_ball_appearance(
         self,
-        frame: "np.ndarray",
-        cx: int,
-        cy: int,
-        patch_radius: int = 12,
-        forced_radius: Optional[float] = None,
-    ) -> Tuple[float, "np.ndarray", "np.ndarray", "np.ndarray"]:
-        h, w = frame.shape[:2]
-        r_p = max(5, patch_radius)
-        roi_hsv = cv2.cvtColor(
-            frame[max(0, cy - r_p) : min(h, cy + r_p + 1), max(0, cx - r_p) : min(w, cx + r_p + 1)],
-            cv2.COLOR_BGR2HSV,
-        )
-        med_h, med_s, med_v = (
-            float(np.median(roi_hsv[:, :, 0])),
-            float(np.median(roi_hsv[:, :, 1])),
-            float(np.median(roi_hsv[:, :, 2])),
-        )
-        lower = np.array([
-            max(0, int(med_h - CONFIG["HSV_HUE_MARGIN"])),
-            max(0, int(med_s - CONFIG["HSV_SAT_MARGIN"])),
-            max(0, int(med_v - CONFIG["HSV_VAL_MARGIN"])),
-        ], dtype=np.uint8)
-        upper = np.array([
-            min(179, int(med_h + CONFIG["HSV_HUE_MARGIN"])),
-            min(255, int(med_s + CONFIG["HSV_SAT_MARGIN"])),
-            min(255, int(med_v + CONFIG["HSV_VAL_MARGIN"])),
-        ], dtype=np.uint8)
+        small: "np.ndarray",
+        cx_s: int,
+        cy_s: int,
+        r_scale: float,
+        patch_radius: int = 8,
+        forced_radius_small: Optional[float] = None,
+    ) -> Tuple[float, "np.ndarray", List[Tuple["np.ndarray", "np.ndarray"]]]:
+        sh, sw = small.shape[:2]
+        r_p = max(4, patch_radius)
+        patch_bgr = small[max(0, cy_s - r_p) : min(sh, cy_s + r_p + 1), max(0, cx_s - r_p) : min(sw, cx_s + r_p + 1)]
+        roi_hsv = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2HSV)
 
-        # Use Saturation+Value histogram for white/grey balls, Hue+Saturation for coloured balls
-        self._use_sv_hist = med_s < 40.0
+        # Circular mean hue handles red balls right across the 0/179 wrap boundary
+        h_vals = roi_hsv[:, :, 0].astype(np.float32) * (2.0 * math.pi / 180.0)
+        mean_angle = math.atan2(float(np.mean(np.sin(h_vals))), float(np.mean(np.cos(h_vals))))
+        med_h = (mean_angle * (180.0 / (2.0 * math.pi))) % 180.0
+        med_s = float(np.median(roi_hsv[:, :, 1]))
+        med_v = float(np.median(roi_hsv[:, :, 2]))
+
+        is_white, raw_ranges = compute_hsv_ranges(med_h, med_s, med_v)
+        self._use_sv_hist = is_white
+        hsv_ranges = [
+            (np.array(lo, dtype=np.uint8), np.array(hi, dtype=np.uint8))
+            for lo, hi in raw_ranges
+        ]
+
         if self._use_sv_hist:
             roi_hist = cv2.calcHist([roi_hsv], [1, 2], None, [16, 16], [0, 256, 0, 256])
         else:
             roi_hist = cv2.calcHist([roi_hsv], [0, 1], None, [18, 16], [0, 180, 0, 256])
         cv2.normalize(roi_hist, roi_hist, 0, 255, cv2.NORM_MINMAX)
 
-        if forced_radius is not None:
-            est_r = max(float(CONFIG["MIN_BALL_RADIUS_PX"]), min(float(CONFIG["MAX_BALL_RADIUS_PX"]), float(forced_radius)))
-            return est_r, roi_hist, lower, upper
+        min_r_s = float(CONFIG["MIN_BALL_RADIUS_PX"]) / r_scale
+        max_r_s = float(CONFIG["MAX_BALL_RADIUS_PX"]) / r_scale
 
-        est_r = float(CONFIG["BALL_INIT_RADIUS_PX"])
-        sr = 60
-        sx1, sy1, sx2, sy2 = max(0, cx - sr), max(0, cy - sr), min(w, cx + sr), min(h, cy + sr)
-        mask = cv2.inRange(cv2.cvtColor(frame[sy1:sy2, sx1:sx2], cv2.COLOR_BGR2HSV), lower, upper)
-        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        if forced_radius_small is not None:
+            est_r_s = max(min_r_s, min(max_r_s, float(forced_radius_small)))
+            return est_r_s, roi_hist, hsv_ranges
+
+        est_r_s = float(CONFIG["BALL_INIT_RADIUS_PX"]) / r_scale
+        sr = max(20, int(round(60.0 / r_scale)))
+        sx1, sy1, sx2, sy2 = max(0, cx_s - sr), max(0, cy_s - sr), min(sw, cx_s + sr), min(sh, cy_s + sr)
+        search_hsv = cv2.cvtColor(small[sy1:sy2, sx1:sx2], cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(search_hsv, hsv_ranges[0][0], hsv_ranges[0][1])
+        for lo, hi in hsv_ranges[1:]:
+            mask = cv2.bitwise_or(mask, cv2.inRange(search_hsv, lo, hi))
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         mask = cv2.morphologyEx(cv2.morphologyEx(mask, cv2.MORPH_OPEN, k), cv2.MORPH_CLOSE, k)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for cnt in contours:
-            if cv2.pointPolygonTest(cnt, (cx - sx1, cy - sy1), False) >= 0:
+            if cv2.pointPolygonTest(cnt, (cx_s - sx1, cy_s - sy1), False) >= 0:
                 (_, _), rad = cv2.minEnclosingCircle(cnt)
-                if CONFIG["MIN_BALL_RADIUS_PX"] <= rad <= CONFIG["MAX_BALL_RADIUS_PX"] * 0.75:
-                    est_r = float(rad)
+                if min_r_s <= rad <= max_r_s * 0.75:
+                    est_r_s = float(rad)
                 break
-        return est_r, roi_hist, lower, upper
+        return est_r_s, roi_hist, hsv_ranges
 
-    def _update_hsv_camshift(self, frame: "np.ndarray") -> Optional[Tuple[float, float, float]]:
-        """Local-ROI HSV histogram + CamShift tracker (ignores people/legs elsewhere)."""
-        if self._roi_hist is None or self._hsv_lower is None or self._hsv_upper is None or not self.samples:
+    def _search_flight_corridor(
+        self,
+        small: "np.ndarray",
+        gray_small: "np.ndarray",
+        dt: float,
+        sx: float,
+        sy: float,
+        r_scale: float,
+        max_speed_px_s: Optional[float] = None,
+        in_flight: bool = False,
+    ) -> Optional[Tuple[float, float, float]]:
+        """
+        Search along the predicted flight path (or launch zone) combining frame
+        differencing with the ball's colour mask. Tracks 60+ km/h balls moving
+        2.5+ diameters per frame while ignoring static background and non-ball motion.
+        """
+        if self._prev_gray_small is None or self._prev_gray_small.shape != gray_small.shape or not self.samples:
             return None
 
-        h, w = frame.shape[:2]
+        sh, sw = small.shape[:2]
         prev = self.samples[-1]
-        pred_x = prev.x + self._vx * (1.0 / 30.0)
-        pred_y = prev.y + self._vy * (1.0 / 30.0)
+        prev_sx, prev_sy = prev.x / sx, prev.y / sy
+        vx_s, vy_s = self._vx / sx, self._vy / sy
+        r_s = max(3.0, self._smooth_radius / r_scale)
+        speed_s = math.hypot(vx_s, vy_s)
+
+        pred_sx = prev_sx + vx_s * dt
+        pred_sy = prev_sy + vy_s * dt
+
+        if speed_s >= float(CONFIG["FAST_FLIGHT_SPEED_RADII_S"]) * r_s:
+            look = float(CONFIG["FLIGHT_CORRIDOR_LOOKAHEAD"])
+            far_sx = prev_sx + vx_s * dt * look
+            far_sy = prev_sy + vy_s * dt * look
+            pad = max(14.0, float(CONFIG["FLIGHT_CORRIDOR_PAD_RADII"]) * r_s)
+            rx1 = max(0, int(min(prev_sx, pred_sx, far_sx) - pad))
+            ry1 = max(0, int(min(prev_sy, pred_sy, far_sy) - pad))
+            rx2 = min(sw, int(max(prev_sx, pred_sx, far_sx) + pad))
+            ry2 = min(sh, int(max(prev_sy, pred_sy, far_sy) + pad))
+        else:
+            rad = max(24.0, float(CONFIG["LAUNCH_SEARCH_RADII"]) * r_s + speed_s * dt * 1.4)
+            rx1 = max(0, int(pred_sx - rad))
+            ry1 = max(0, int(pred_sy - rad))
+            rx2 = min(sw, int(pred_sx + rad))
+            ry2 = min(sh, int(pred_sy + rad))
+
+        if (rx2 - rx1) < 12 or (ry2 - ry1) < 12:
+            return None
+
+        diff = cv2.absdiff(gray_small[ry1:ry2, rx1:rx2], self._prev_gray_small[ry1:ry2, rx1:rx2])
+        _, motion_mask = cv2.threshold(diff, int(CONFIG["MOTION_DIFF_THRESHOLD"]), 255, cv2.THRESH_BINARY)
+        k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        motion_mask = cv2.dilate(motion_mask, k3, iterations=1)
+
+        roi_hsv = cv2.cvtColor(small[ry1:ry2, rx1:rx2], cv2.COLOR_BGR2HSV)
+        colour_mask = self._ball_colour_mask(roi_hsv)
+        combined = cv2.bitwise_and(motion_mask, colour_mask)
+        combined = cv2.morphologyEx(combined, cv2.MORPH_CLOSE, k3)
+
+        contours, _ = cv2.findContours(combined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        min_r_s = float(CONFIG["MIN_BALL_RADIUS_PX"]) / r_scale
+        max_r_s = float(CONFIG["MAX_BALL_RADIUS_PX"]) / r_scale
+        min_area = max(8.0, 0.22 * math.pi * (min_r_s ** 2))
+
+        best: Optional[Tuple[float, float, float]] = None
+        best_cost = float("inf")
+        for cnt in contours:
+            area = cv2.contourArea(cnt)
+            if area < min_area:
+                continue
+            (ccx, ccy), cr = cv2.minEnclosingCircle(cnt)
+            if not (min_r_s * 0.70 <= cr <= max_r_s * 1.25):
+                continue
+            # Slightly relaxed circularity (0.22) allows motion-blurred fast balls while rejecting legs
+            if (area / max(1.0, math.pi * cr * cr)) < 0.22:
+                continue
+
+            gx = (rx1 + ccx) * sx
+            gy = (ry1 + ccy) * sy
+            gr = max(
+                float(CONFIG["MIN_BALL_RADIUS_PX"]),
+                min(float(CONFIG["MAX_BALL_RADIUS_PX"]), float(cr) * r_scale),
+            )
+            if not passes_jump_gate(
+                (prev.x, prev.y),
+                self._vx,
+                self._vy,
+                dt,
+                (gx, gy),
+                self._smooth_radius,
+                max_speed_px_s=max_speed_px_s,
+                in_flight=in_flight,
+            ):
+                continue
+
+            # Ignore tiny static jitter when searching for a moving ball
+            if math.hypot(gx - prev.x, gy - prev.y) < max(3.0, 0.25 * self._smooth_radius):
+                continue
+
+            dist_pred = math.hypot((rx1 + ccx) - pred_sx, (ry1 + ccy) - pred_sy) * r_scale
+            cost = dist_pred + abs(gr - self._smooth_radius) * 1.8
+            if cost < best_cost:
+                best_cost = cost
+                best = (gx, gy, gr)
+
+        return best
+
+    def _update_hsv_camshift(
+        self,
+        small: "np.ndarray",
+        dt: float,
+        sx: float,
+        sy: float,
+        r_scale: float,
+    ) -> Optional[Tuple[float, float, float]]:
+        """Local-ROI HSV histogram + CamShift tracker using real frame dt."""
+        if self._roi_hist is None or not self._hsv_ranges or not self.samples:
+            return None
+
+        sh, sw = small.shape[:2]
+        prev = self.samples[-1]
+        pred_x = (prev.x + self._vx * dt) / sx
+        pred_y = (prev.y + self._vy * dt) / sy
+        r_s = max(3.0, self._smooth_radius / r_scale)
+        step_s = math.hypot(self._vx / sx, self._vy / sy) * dt
+
         pad = min(
-            220,
-            int(CONFIG["CAMSHIFT_SEARCH_PADDING_PX"] + self._smooth_radius * 2.0 + math.hypot(self._vx, self._vy) * 0.03),
+            int(round(220.0 / r_scale)),
+            int(round(CONFIG["CAMSHIFT_SEARCH_PADDING_PX"] / r_scale + r_s * 2.0 + step_s * 1.2)),
         )
         sx1, sy1 = max(0, int(pred_x - pad)), max(0, int(pred_y - pad))
-        sx2, sy2 = min(w, int(pred_x + pad)), min(h, int(pred_y + pad))
-        if sx2 - sx1 < 16 or sy2 - sy1 < 16:
+        sx2, sy2 = min(sw, int(pred_x + pad)), min(sh, int(pred_y + pad))
+        if sx2 - sx1 < 12 or sy2 - sy1 < 12:
             return None
 
-        roi_hsv = cv2.cvtColor(frame[sy1:sy2, sx1:sx2], cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(roi_hsv, self._hsv_lower, self._hsv_upper)
+        roi_hsv = cv2.cvtColor(small[sy1:sy2, sx1:sx2], cv2.COLOR_BGR2HSV)
+        mask = self._ball_colour_mask(roi_hsv)
         if self._use_sv_hist:
             backproj = cv2.calcBackProject([roi_hsv], [1, 2], self._roi_hist, [0, 256, 0, 256], 1)
         else:
@@ -759,10 +1381,10 @@ class BallTracker:
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         combined = cv2.morphologyEx(cv2.morphologyEx(combined, cv2.MORPH_OPEN, k), cv2.MORPH_CLOSE, k)
 
-        win_r = max(10, int(self._smooth_radius * 1.4))
-        wx = max(0, min((sx2 - sx1) - 12, int((pred_x - sx1) - win_r)))
-        wy = max(0, min((sy2 - sy1) - 12, int((pred_y - sy1) - win_r)))
-        ww, wh = min((sx2 - sx1) - wx, max(12, win_r * 2)), min((sy2 - sy1) - wy, max(12, win_r * 2))
+        win_r = max(6, int(round(r_s * 1.4)))
+        wx = max(0, min((sx2 - sx1) - 8, int((pred_x - sx1) - win_r)))
+        wy = max(0, min((sy2 - sy1) - 8, int((pred_y - sy1) - win_r)))
+        ww, wh = min((sx2 - sx1) - wx, max(8, win_r * 2)), min((sy2 - sy1) - wy, max(8, win_r * 2))
 
         try:
             rot_rect, (nx, ny, nw, nh) = cv2.CamShift(
@@ -771,35 +1393,40 @@ class BallTracker:
         except Exception:
             return None
 
-        if nw < 6 or nh < 6 or int(np.count_nonzero(combined[ny : ny + nh, nx : nx + nw])) < 18:
+        min_nz = max(8, int(round(18.0 / (r_scale * r_scale))))
+        if nw < 4 or nh < 4 or int(np.count_nonzero(combined[ny : ny + nh, nx : nx + nw])) < min_nz:
             return None
 
-        cs_cx, cs_cy = sx1 + rot_rect[0][0], sy1 + rot_rect[0][1]
+        cs_cx_s, cs_cy_s = sx1 + rot_rect[0][0], sy1 + rot_rect[0][1]
+        min_r_s = float(CONFIG["MIN_BALL_RADIUS_PX"]) / r_scale
+        max_r_s = float(CONFIG["MAX_BALL_RADIUS_PX"]) / r_scale
+        min_area = max(8.0, 25.0 / (r_scale * r_scale))
+
         contours, _ = cv2.findContours(combined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         best: Optional[Tuple[float, float, float]] = None
         best_cost = float("inf")
         for cnt in contours:
             area = cv2.contourArea(cnt)
-            if area < 25:
+            if area < min_area:
                 continue
             (ccx, ccy), cr = cv2.minEnclosingCircle(cnt)
-            if not (CONFIG["MIN_BALL_RADIUS_PX"] <= cr <= CONFIG["MAX_BALL_RADIUS_PX"]):
+            if not (min_r_s <= cr <= max_r_s):
                 continue
-            if (area / max(1.0, math.pi * cr * cr)) < 0.30:  # Reject non-circular blobs (legs/shoes)
+            if (area / max(1.0, math.pi * cr * cr)) < 0.28:  # Reject non-circular blobs (legs/shoes)
                 continue
-            gx, gy = sx1 + ccx, sy1 + ccy
-            cost = math.hypot(gx - cs_cx, gy - cs_cy) + abs(cr - self._smooth_radius) * 1.5
+            gx_s, gy_s = sx1 + ccx, sy1 + ccy
+            cost = math.hypot(gx_s - cs_cx_s, gy_s - cs_cy_s) + abs(cr - r_s) * 1.5
             if cost < best_cost:
                 best_cost = cost
-                best = (gx, gy, float(cr))
+                best = (gx_s * sx, gy_s * sy, float(cr) * r_scale)
 
         if best is not None:
             return best
-        r_est = max(
+        r_est_full = max(
             float(CONFIG["MIN_BALL_RADIUS_PX"]),
-            min(float(CONFIG["MAX_BALL_RADIUS_PX"]), 0.25 * (rot_rect[1][0] + rot_rect[1][1])),
+            min(float(CONFIG["MAX_BALL_RADIUS_PX"]), 0.25 * (rot_rect[1][0] + rot_rect[1][1]) * r_scale),
         )
-        return (float(cs_cx), float(cs_cy), float(r_est))
+        return (float(cs_cx_s * sx), float(cs_cy_s * sy), float(r_est_full))
 
     def _update_velocity(self, x: float, y: float, timestamp: float) -> float:
         reals = [s for s in self.samples if not s.predicted]
@@ -854,9 +1481,10 @@ def segment_intersects_segment_cross(
 
 class GoalLineDetector:
     """
-    Uses the operator's goal-post clicks A and B as the y-axis (x = 0).
-    Tests consecutive ball segments P1->P2 against A-B using 2D cross products,
-    enforcing kicker-to-goal direction so rebounds back out never count.
+    Uses the operator's two goal-post clicks A (left post) and B (right post, at the
+    same height) as the goal-line axis (x = 0). Tests consecutive ball segments P1->P2
+    against A-B using 2D cross products, enforcing kicker-to-goal direction so rebounds
+    back out never count.
     """
 
     def __init__(
@@ -864,13 +1492,12 @@ class GoalLineDetector:
         line_a: Tuple[float, float],
         line_b: Tuple[float, float],
         goal_width_m: float = CONFIG["DEFAULT_GOAL_WIDTH_M"],
+        force_two_post: Optional[bool] = None,
     ) -> None:
         ax, ay, bx, by = float(line_a[0]), float(line_a[1]), float(line_b[0]), float(line_b[1])
-        # In image coordinates (y downward): if predominantly vertical, orient A = bottom, B = top
-        if CONFIG.get("FORCE_TWO_POST_MODE", False):
-            self.is_vertical_post = False
-        else:
-            self.is_vertical_post = abs(ay - by) >= abs(ax - bx)
+        use_two_post = bool(CONFIG["FORCE_TWO_POST_MODE"]) if force_two_post is None else bool(force_two_post)
+        # With FORCE_TWO_POST_MODE=True, always take the horizontal two-post path (no OVER)
+        self.is_vertical_post = False if use_two_post else (abs(ay - by) >= abs(ax - bx))
         if self.is_vertical_post and ay < by:
             ax, ay, bx, by = bx, by, ax, ay
 
@@ -899,6 +1526,9 @@ class GoalLineDetector:
 
     def px_speed_to_kmh(self, speed_px_s: float) -> float:
         return speed_px_s * self.metres_per_pixel * 3.6
+
+    def kmh_to_px_speed(self, speed_kmh: float) -> float:
+        return float(speed_kmh) / max(1e-9, self.metres_per_pixel * 3.6)
 
     def check_crossing(
         self,
@@ -983,11 +1613,12 @@ class GoalLineDetector:
         return None
 
     def _describe_goal_spot(
-        self, t: float, radius_now: float = 20.0, initial_radius: float = 20.0
+        self, t: float, radius_now: float, initial_radius: float
     ) -> str:
-        """Create a clean human-friendly corner description for the result screen."""
-        left_max = float(CONFIG.get("PLACEMENT_LEFT_CORNER_MAX_T", 0.30))
-        right_min = float(CONFIG.get("PLACEMENT_RIGHT_CORNER_MIN_T", 0.70))
+        """Placement wording along the goal line: Left corner / Centre / Right corner."""
+        _ = (radius_now, initial_radius)
+        left_max = float(CONFIG["GOAL_LEFT_CORNER_MAX_T"])
+        right_min = float(CONFIG["GOAL_RIGHT_CORNER_MIN_T"])
         if t <= left_max:
             return "Left corner"
         if t >= right_min:
@@ -996,20 +1627,28 @@ class GoalLineDetector:
 
 
 # =============================================================================
-# 4. Scoring & Hype Result Screen
+# 4. Scoring, Speed Words, Tips, Daily Rank & Hype Result Screen
 # =============================================================================
+def get_speed_word(speed_kmh: float) -> str:
+    """Map shot speed (km/h) to a visitor-friendly speed band word from CONFIG."""
+    speed = max(0.0, float(speed_kmh))
+    for upper_edge, label in CONFIG["SPEED_BANDS"]:
+        if speed < float(upper_edge):
+            return str(label)
+    return str(CONFIG["SPEED_BAND_TOP_WORD"])
+
+
 def get_rank_title(score: int, verdict: Optional[str] = None) -> str:
     """
-    Return hype rank title.
-    For WIDE returns CONFIG['RANK_TITLE_WIDE'] ('SO CLOSE').
-    For MISS returns CONFIG['RANK_TITLE_MISS'] ('TRY AGAIN').
-    For GOAL (or when verdict is None/omitted for backward compatibility),
-    uses score thresholds.
+    Visitor title for the result screen.
+    - GOAL (or verdict omitted for backward compatibility): score-based titles.
+    - WIDE: CONFIG['TITLE_WIDE'] ('SO CLOSE').
+    - MISS: CONFIG['TITLE_MISS'] ('TRY AGAIN').
     """
     if verdict == "WIDE":
-        return str(CONFIG.get("RANK_TITLE_WIDE", "SO CLOSE"))
+        return str(CONFIG["TITLE_WIDE"])
     if verdict == "MISS":
-        return str(CONFIG.get("RANK_TITLE_MISS", "TRY AGAIN"))
+        return str(CONFIG["TITLE_MISS"])
     if score >= 90:
         return "LEGEND"
     if score >= 75:
@@ -1021,119 +1660,85 @@ def get_rank_title(score: int, verdict: Optional[str] = None) -> str:
     return "KEEP PRACTISING"
 
 
-def get_speed_word(speed_kmh: float) -> str:
-    """Return a descriptive speed word from CONFIG['SPEED_BANDS'] (e.g. Gentle, Solid, Powerful, Rocket)."""
-    bands = CONFIG.get("SPEED_BANDS", [
-        (35.0, "Gentle"),
-        (55.0, "Solid"),
-        (75.0, "Powerful"),
-        (float("inf"), "Rocket"),
-    ])
-    for upper_bound, word in bands:
-        if speed_kmh < upper_bound:
-            return word
-    return "Rocket"
-
-
-def get_tip(verdict: str, power_sub: float, accuracy_sub: float) -> str:
-    """
-    Select coaching tip based on outcome and sub-scores.
-    Selection rules:
-    - WIDE: Point your standing foot at your target and keep your head still.
-    - MISS: Try again: pick your corner before the run-up and aim inside the posts.
-    - GOAL where both Power & Accuracy >= TIP_HIGH_SCORE_THRESHOLD (default 75):
-      Now go for the very corner for the maximum score.
-    - GOAL where Power < Accuracy:
-      Strike through the middle of the ball and follow through.
-    - GOAL where Accuracy is lower (ties go to Power):
-      Aim for the corners. The keeper covers the middle.
-    """
-    tips = CONFIG.get("TIPS", {})
-    def _lookup(key: str, fallback: str) -> str:
-        if isinstance(tips, dict):
-            return tips.get(key, fallback)
-        if isinstance(tips, (list, tuple)):
-            mapping = {
-                "WIDE": 0,
-                "MISS": 1,
-                "GOAL_LOW_POWER": 2,
-                "GOAL_LOW_ACCURACY": 3,
-                "GOAL_HIGH_PERFORMANCE": 4,
-            }
-            idx = mapping.get(key, 0)
-            if idx < len(tips):
-                return str(tips[idx])
-        return fallback
-
+def select_result_tip(
+    verdict: str,
+    power_score: float,
+    accuracy_score: float,
+) -> str:
+    """Select one short coaching tip from CONFIG['RESULT_TIPS'] based on outcome & sub-scores."""
+    tips_map = {str(k): str(v) for k, v in CONFIG["RESULT_TIPS"]}
     if verdict == "WIDE":
-        return _lookup("WIDE", "Point your standing foot at your target and keep your head still.")
+        return tips_map.get("WIDE", "")
     if verdict == "MISS":
-        return _lookup("MISS", "Try again: pick your corner before the run-up and aim inside the posts.")
-
-    high_threshold = float(CONFIG.get("TIP_HIGH_SCORE_THRESHOLD", 75))
-    if power_sub >= high_threshold and accuracy_sub >= high_threshold:
-        return _lookup("GOAL_HIGH_PERFORMANCE", "Now go for the very corner for the maximum score.")
-    if power_sub < accuracy_sub:
-        return _lookup("GOAL_LOW_POWER", "Strike through the middle of the ball and follow through.")
-    return _lookup("GOAL_LOW_ACCURACY", "Aim for the corners. The keeper covers the middle.")
+        return tips_map.get("MISS", "")
+    # GOAL rules
+    high_thresh = float(CONFIG["TIP_HIGH_SCORE_THRESHOLD"])
+    if power_score >= high_thresh and accuracy_score >= high_thresh:
+        return tips_map.get("GOAL_BOTH_HIGH", "")
+    # Ties go to Power
+    if power_score <= accuracy_score:
+        return tips_map.get("GOAL_POWER", "")
+    return tips_map.get("GOAL_ACCURACY", "")
 
 
 def load_today_scores(csv_path: str) -> List[int]:
-    """Read today's recorded scores from results.csv. Returns empty list on missing/corrupt/locked file."""
-    if not os.path.isfile(csv_path):
+    """
+    Read today's logged kick scores from results.csv.
+    Handles missing, empty, corrupt, or locked files cleanly by returning [].
+    """
+    if not csv_path or not os.path.isfile(csv_path):
         return []
     today_prefix = datetime.now().strftime("%Y-%m-%d")
     scores: List[int] = []
     try:
         with open(csv_path, "r", newline="", encoding="utf-8") as fh:
             reader = csv.DictReader(fh)
+            if not reader.fieldnames:
+                return []
             for row in reader:
-                ts = (row.get("time") or row.get("timestamp") or "").strip()
+                if not isinstance(row, dict):
+                    continue
+                ts = str(row.get("time") or row.get("timestamp") or "").strip()
                 if ts.startswith(today_prefix):
                     try:
-                        scores.append(int(float(row.get("score", 0))))
+                        val = int(round(float(row.get("score", ""))))
+                        scores.append(val)
                     except (TypeError, ValueError):
                         pass
-    except Exception:
-        pass
+    except (OSError, csv.Error, UnicodeDecodeError):
+        return []
     return scores
-
-
-def compute_rank_today(current_score: int, today_scores: List[int]) -> Tuple[int, int]:
-    """
-    Compute 1-based rank by score among all of today's logged kicks.
-    Returns (rank_N, total_M).
-    Handles today_scores whether current_score is already in it or not.
-    """
-    all_scores = list(today_scores)
-    if not all_scores or current_score not in all_scores:
-        all_scores.append(current_score)
-    m = len(all_scores)
-    n = sum(1 for s in all_scores if s > current_score) + 1
-    return n, m
 
 
 def load_best_score_today(csv_path: str) -> int:
     """Read today's highest recorded score from results.csv if it exists."""
-    scores = load_today_scores(csv_path)
-    return max(scores) if scores else 0
+    return max(load_today_scores(csv_path), default=0)
+
+
+def compute_rank_today(current_score: int, all_scores_today: List[int]) -> Tuple[int, int]:
+    """
+    Compute (rank_1_based, total_kicks_today) for current_score among all_scores_today
+    (which includes the current kick). Falls back safely if the list is empty.
+    """
+    valid = [int(s) for s in all_scores_today]
+    if not valid:
+        return (1, 1)
+    higher = sum(1 for s in valid if s > int(current_score))
+    return (higher + 1, len(valid))
 
 
 class ResultPanel:
-    """Computes simple 0-100 averaged scores, draws hype overlay, saves CSV + snapshot."""
+    """Computes 0-100 scores with sub-scores, draws hype overlay, saves CSV + snapshot."""
 
     @staticmethod
-    def compute_score(
+    def compute_score_breakdown(
         result: str,
         speed_kmh: float,
         t_along_line: Optional[float],
-    ) -> ScoreResult:
+    ) -> ScoreBreakdown:
         """
-        Final score = weighted average of 0-100 sub-scores (Outcome, Power, Accuracy),
-        rounded to a whole number. All weights & thresholds live in CONFIG.
-        A MISS always stays strictly below 40.
-        Returns a ScoreResult (int subclass) with outcome, power, and accuracy/placement
-        sub-scores (0-100 each), backward-compatible with int comparisons.
+        Compute final 0-100 score plus its Outcome, Power, and Accuracy sub-scores (0-100 each).
+        All weights & thresholds live in CONFIG. A MISS always stays strictly below 40.
         """
         # 1. Outcome sub-score
         if result == "GOAL":
@@ -1171,7 +1776,24 @@ class ResultPanel:
         final_score = max(0, min(100, final_score))
         if result == "MISS":
             final_score = min(final_score, int(CONFIG["SCORE_MISS_MAX_FINAL"]))
-        return ScoreResult(final_score, outcome_sub, power_sub, accuracy_sub)
+        return ScoreBreakdown(final_score, outcome_sub, power_sub, accuracy_sub)
+
+    @staticmethod
+    def compute_score(
+        result: str,
+        speed_kmh: float,
+        t_along_line: Optional[float],
+        return_breakdown: bool = False,
+    ) -> Union[int, ScoreBreakdown]:
+        """
+        Backward-compatible score entry point.
+        - Default (return_breakdown=False): returns final integer score (0..100).
+        - return_breakdown=True: returns ScoreBreakdown(final, outcome, power, accuracy).
+        """
+        breakdown = ResultPanel.compute_score_breakdown(result, speed_kmh, t_along_line)
+        if return_breakdown:
+            return breakdown
+        return breakdown.final
 
     @staticmethod
     def draw_trail_and_crossing(
@@ -1193,7 +1815,7 @@ class ResultPanel:
                 )
         if crossing_point is not None:
             cx, cy = int(round(crossing_point[0])), int(round(crossing_point[1]))
-            col = (0, 240, 100) if verdict == "GOAL" else (0, 175, 255) if verdict in ("WIDE", "OVER") else (60, 60, 245)
+            col = (0, 240, 100) if verdict == "GOAL" else (0, 175, 255) if verdict == "WIDE" else (60, 60, 245)
             cv2.circle(frame, (cx, cy), 14, col, 3, cv2.LINE_AA)
             cv2.drawMarker(frame, (cx, cy), (255, 255, 255), cv2.MARKER_CROSS, 24, 2, cv2.LINE_AA)
 
@@ -1222,11 +1844,11 @@ class ResultPanel:
 
         ResultPanel.draw_trail_and_crossing(canvas, record.trail, record.crossing_point, record.result)
 
-        # Headline & colour scheme
+        # Headline & colour scheme (visitor-facing outcomes: GOAL, WIDE, MISS only)
         if record.result == "GOAL":
             headline = "GOAL!"
             accent = (60, 240, 105)
-        elif record.result in ("WIDE", "OVER"):
+        elif record.result == "WIDE":
             headline = "SO CLOSE!"
             accent = (0, 175, 255)
         else:
@@ -1244,67 +1866,70 @@ class ResultPanel:
             cv2.rectangle(canvas, (6, 6), (w - 7, h - 7), border_col, 14)
 
         # Count-up score animation over ~1.5 s
-        score_val = int(record.score)
-        out_raw = getattr(record.score, "outcome", record.sub_scores[0])
-        pow_raw = getattr(record.score, "power", record.sub_scores[1])
-        acc_raw = getattr(record.score, "placement", record.sub_scores[2])
-
         if for_snapshot or elapsed_sec >= CONFIG["SCORE_COUNTUP_SEC"]:
-            shown_score = score_val
-            shown_out = out_raw
-            shown_pow = pow_raw
-            shown_acc = acc_raw
+            shown_score = record.score
         else:
             frac = max(0.0, min(1.0, elapsed_sec / max(0.1, float(CONFIG["SCORE_COUNTUP_SEC"]))))
             eased = 1.0 - (1.0 - frac) ** 2
-            shown_score = int(round(score_val * eased))
-            shown_out = int(round(out_raw * eased))
-            shown_pow = int(round(pow_raw * eased))
-            shown_acc = int(round(acc_raw * eased))
+            shown_score = int(round(record.score * eased))
 
-        # Big readable typography proportioned to frame height
+        # Big readable typography proportioned to frame height + compact breakdown/tip rows
         s_factor = max(0.65, min(1.3, h / 720.0))
-        _draw_centered_box_text(canvas, headline, int(h * 0.20), 2.7 * s_factor, accent, max(4, int(6 * s_factor)), pad_x=42, pad_y=18)
-        _draw_centered_box_text(canvas, f"{shown_score} / 100", int(h * 0.42), 3.0 * s_factor, (255, 255, 255), max(4, int(7 * s_factor)), pad_x=46, pad_y=20)
+        _draw_centered_box_text(canvas, headline, int(h * 0.19), 2.7 * s_factor, accent, max(4, int(6 * s_factor)), pad_x=40, pad_y=18)
+        _draw_centered_box_text(canvas, f"{shown_score} / 100", int(h * 0.39), 3.0 * s_factor, (255, 255, 255), max(4, int(7 * s_factor)), pad_x=44, pad_y=18)
 
-        # Score breakdown under score: Result, Power, Placement (0-100 each)
-        breakdown_txt = f"Result {shown_out}   Power {shown_pow}   Placement {shown_acc}"
+        # Sub-score breakdown row right under the score
+        breakdown_txt = (
+            f"Result: {int(round(record.outcome_score))}   |   "
+            f"Power: {int(round(record.power_score))}   |   "
+            f"Placement: {int(round(record.accuracy_score))}"
+        )
         _draw_centered_box_text(
             canvas,
             breakdown_txt,
-            int(h * 0.53),
-            0.70 * s_factor,
-            (210, 224, 238),
+            int(h * 0.49),
+            0.66 * s_factor,
+            (215, 226, 238),
             max(1, int(2 * s_factor)),
-            pad_x=24,
-            pad_y=8,
-            bg_alpha=0.72,
-            font=cv2.FONT_HERSHEY_DUPLEX,
+            pad_x=20,
+            pad_y=7,
+            font=cv2.FONT_HERSHEY_SIMPLEX,
         )
 
-        _draw_centered_box_text(canvas, record.rank_title, int(h * 0.65), 1.35 * s_factor, accent, max(2, int(4 * s_factor)), pad_x=32, pad_y=12)
-        _draw_centered_box_text(canvas, record.detail_line, int(h * 0.75), 0.95 * s_factor, (235, 240, 246), max(2, int(2 * s_factor)), pad_x=26, pad_y=10)
+        _draw_centered_box_text(canvas, record.rank_title, int(h * 0.61), 1.38 * s_factor, accent, max(2, int(4 * s_factor)), pad_x=30, pad_y=12)
+        _draw_centered_box_text(canvas, record.detail_line, int(h * 0.72), 0.92 * s_factor, (235, 240, 246), max(2, int(2 * s_factor)), pad_x=24, pad_y=10)
 
-        # Rank today (GOAL only, when SHOW_RANK_TODAY is enabled) and tip line
-        if record.rank_today and record.result == "GOAL":
+        # Optional daily rank (GOAL only, when SHOW_RANK_TODAY is True) + wrapped coaching tip
+        show_rank = bool(CONFIG["SHOW_RANK_TODAY"]) and record.result == "GOAL" and bool(record.rank_today_text)
+        if show_rank:
             _draw_centered_box_text(
                 canvas,
-                record.rank_today,
-                int(h * 0.83),
-                0.78 * s_factor,
-                accent,
+                record.rank_today_text,
+                int(h * 0.79),
+                0.62 * s_factor,
+                (255, 230, 110),
                 max(1, int(2 * s_factor)),
-                pad_x=20,
+                pad_x=18,
                 pad_y=6,
-                bg_alpha=0.65,
-                font=cv2.FONT_HERSHEY_DUPLEX,
+                font=cv2.FONT_HERSHEY_SIMPLEX,
             )
-            if record.tip:
-                _draw_wrapped_tip(canvas, record.tip, int(h * 0.88), 0.54 * s_factor, (220, 230, 242), 1)
+            tip_y = int(h * 0.86)
         else:
-            # WIDE, MISS, or SHOW_RANK_TODAY disabled: tip takes rank's place
-            if record.tip:
-                _draw_wrapped_tip(canvas, record.tip, int(h * 0.84), 0.58 * s_factor, (220, 230, 242), 1)
+            tip_y = int(h * 0.83)
+
+        if record.tip_line:
+            _draw_centered_wrapped_box_text(
+                canvas,
+                record.tip_line,
+                tip_y,
+                0.58 * s_factor,
+                (225, 236, 248),
+                1,
+                pad_x=18,
+                pad_y=6,
+                font=cv2.FONT_HERSHEY_SIMPLEX,
+                max_lines=2,
+            )
 
         # Today's best score in top-right corner
         best_txt = f"BEST TODAY: {best_today} / 100"
@@ -1322,12 +1947,12 @@ class ResultPanel:
             _draw_centered_box_text(
                 canvas,
                 "Press [N] for next visitor   |   [B] Redo ball   |   [G] Redo goal",
-                int(h * 0.94),
-                0.62 * s_factor,
+                int(h * 0.95),
+                0.60 * s_factor,
                 (200, 212, 224),
                 1,
                 pad_x=20,
-                pad_y=8,
+                pad_y=7,
                 font=cv2.FONT_HERSHEY_SIMPLEX,
             )
         return canvas
@@ -1355,7 +1980,10 @@ class ResultPanel:
             os.makedirs(CONFIG["SNAPSHOT_DIR"], exist_ok=True)
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             snap_path = os.path.join(CONFIG["SNAPSHOT_DIR"], f"kick_{stamp}_{record.result.lower()}.png")
-            cv2.imwrite(snap_path, snapshot_frame)
+            written = cv2.imwrite(snap_path, snapshot_frame)
+            if not written:
+                print(f"[Warning] Could not save snapshot: cv2.imwrite returned False for {snap_path}")
+                snap_path = None
         except Exception as exc:
             print(f"[Warning] Could not save snapshot: {exc}")
             snap_path = None
@@ -1366,7 +1994,7 @@ class ResultPanel:
 # 5. KickStateMachine — SETUP_GOAL -> SETUP_BALL -> READY -> TRACKING -> RESULT
 # =============================================================================
 class KickStateMachine:
-    """Manages setup clicks, 1-second rest arming, single-kick tracking, and latched results."""
+    """Manages setup clicks, hysteresis rest arming, single-kick tracking, and latched results."""
 
     STATE_SETUP_GOAL = "SETUP_GOAL"
     STATE_SETUP_BALL = "SETUP_BALL"
@@ -1385,17 +2013,38 @@ class KickStateMachine:
         self._ball_drag_start: Optional[Tuple[int, int]] = None
         self._ball_drag_curr: Optional[Tuple[int, int]] = None
 
-        self._rest_start: Optional[float] = None
-        self._at_rest = False
+        self._kick_trigger = KickTriggerDetector()
         self._kick_start: Optional[float] = None
-        self._peak_speed_px_s = 0.0
+        self._kick_speeds_px_s: List[float] = []
         self._kick_trail: List[Tuple[float, float]] = []
+        self._last_sample: Optional[BallSample] = None
         self.result_record: Optional[PenaltyRecord] = None
         self._result_base_frame: Optional["np.ndarray"] = None
         self._result_timestamp: float = 0.0
-        self.today_scores: List[int] = load_today_scores(CONFIG["RESULTS_CSV_PATH"])
-        self.best_today_score: int = max(self.today_scores) if self.today_scores else load_best_score_today(CONFIG["RESULTS_CSV_PATH"])
+        self._today_scores: List[int] = load_today_scores(CONFIG["RESULTS_CSV_PATH"])
+        self.best_today_score: int = max(self._today_scores, default=0)
         self.status_hint = "Click left post, then right post (at the same height)"
+
+    def recover_from_error(self) -> None:
+        """Reset transient kick state after an unexpected runtime error while keeping setup if possible."""
+        self._ball_drag_start = None
+        self._ball_drag_curr = None
+        self._kick_trigger.reset()
+        self._kick_start = None
+        self._kick_speeds_px_s = []
+        self._kick_trail = []
+        self.result_record = None
+        self._result_base_frame = None
+        if self.goal_detector is None:
+            self.goal_clicks.clear()
+            self.state = self.STATE_SETUP_GOAL
+            self.status_hint = "Recovered from error. Click left post, then right post (at the same height)."
+        elif self.ball_tracker.is_initialized and not self.ball_tracker.is_lost:
+            self.state = self.STATE_READY
+            self.status_hint = "Recovered from error. Hold ball still for 1.0 s to arm..."
+        else:
+            self.state = self.STATE_SETUP_BALL
+            self.status_hint = "Recovered from error. Click on the ball (or press [B])."
 
     def on_mouse(self, event: int, x: int, y: int, frame: Optional["np.ndarray"], timestamp: float) -> None:
         if frame is None:
@@ -1404,7 +2053,7 @@ class KickStateMachine:
         if self.state == self.STATE_SETUP_GOAL and event == cv2.EVENT_LBUTTONDOWN:
             self.goal_clicks.append((x, y))
             if len(self.goal_clicks) == 1:
-                self.status_hint = "Click right post (at the same height)"
+                self.status_hint = "Click right post (at the same height as left post)"
             else:
                 try:
                     self.goal_detector = GoalLineDetector(
@@ -1416,7 +2065,7 @@ class KickStateMachine:
                     self.status_hint = "Click on the ball (or drag a small box around it)"
                 except ValueError:
                     self.goal_clicks.clear()
-                    self.status_hint = "Goal points too close. Click left post again"
+                    self.status_hint = "Posts too close. Click left post, then right post (at the same height)"
             return
 
         # Allow clicking/dragging ball during SETUP_BALL, or directly when ball is lost in READY
@@ -1440,45 +2089,53 @@ class KickStateMachine:
             bbox = (min(sx, x), min(sy, y), dx, dy) if (dx >= 10 and dy >= 10) else None
 
             self.ball_tracker.init(frame, x, y, timestamp, bbox=bbox)
+            self._last_sample = self.ball_tracker.samples[-1] if self.ball_tracker.samples else None
             if self.goal_detector is not None and self.ball_tracker.samples:
                 s0 = self.ball_tracker.samples[-1]
                 self.goal_detector.set_kicker_side_from_point((s0.x, s0.y))
 
             if self.state == self.STATE_READY:
-                self._rest_start, self._at_rest = None, False
+                self._kick_trigger.reset()
                 self.status_hint = "Ball re-locked. Hold ball still for 1.0 s to arm..."
             else:
                 self.status_hint = f"Ball locked ({self.ball_tracker.tracker_mode}). Press [SPACE] to arm."
 
     def on_key(self, key: int, frame: Optional["np.ndarray"], timestamp: float) -> None:
-        if key == ord("d"):
+        key_char = chr(key).lower() if 0 <= key < 128 else ""
+        if key_char == "d":
             self.debug_mode = not self.debug_mode
-        elif key == ord("g"):
+        elif key_char == "g":
             self.goal_clicks.clear()
             self.goal_detector = None
             self.result_record = None
             self._result_base_frame = None
             self._ball_drag_start = None
             self._ball_drag_curr = None
+            self._kick_trigger.reset()
             self.state = self.STATE_SETUP_GOAL
             self.status_hint = "Click left post, then right post (at the same height)"
-        elif key == ord("b"):
+        elif key_char == "b":
             self.ball_tracker = BallTracker()
+            self._last_sample = None
             self.result_record = None
             self._result_base_frame = None
             self._ball_drag_start = None
             self._ball_drag_curr = None
+            self._kick_trigger.reset()
             if self.goal_detector is None:
                 self.state = self.STATE_SETUP_GOAL
                 self.status_hint = "Click left post, then right post (at the same height)"
             else:
                 self.state = self.STATE_SETUP_BALL
                 self.status_hint = "Click on the ball (or drag a small box around it)"
-        elif key == ord("n"):
+        elif key_char == "n":
             self.result_record = None
             self._result_base_frame = None
-            self._rest_start, self._at_rest, self._kick_start = None, False, None
-            self._peak_speed_px_s, self._kick_trail = 0.0, []
+            self._kick_trigger.reset()
+            self._kick_start = None
+            self._kick_speeds_px_s = []
+            self._kick_trail = []
+            self._last_sample = None
             if self.goal_detector is None:
                 self.state = self.STATE_SETUP_GOAL
                 self.status_hint = "Click left post, then right post (at the same height)"
@@ -1486,48 +2143,72 @@ class KickStateMachine:
                 self.ball_tracker = BallTracker()
                 self.state = self.STATE_SETUP_BALL
                 self.status_hint = "Next visitor: Click on the ball, then press [SPACE]"
-        elif key == ord(" "):
+        elif key_char == " ":
             if self.goal_detector is None:
-                self.status_hint = "Select the goal posts first (left post, then right post at the same height)."
+                self.status_hint = "Select the goal first: click left post, then right post (at the same height)."
             elif not self.ball_tracker.is_initialized or self.ball_tracker.is_lost:
                 self.status_hint = "Click on the ball first before pressing [SPACE]."
             elif self.state in (self.STATE_SETUP_BALL, self.STATE_READY):
                 if frame is not None and self.ball_tracker.samples:
-                    last = self.ball_tracker.samples[-1]
-                    self.ball_tracker.init(frame, int(last.x), int(last.y), timestamp)
-                    self.goal_detector.set_kicker_side_from_point((last.x, last.y))
-                self._rest_start, self._at_rest, self._kick_start = None, False, None
-                self._peak_speed_px_s, self._kick_trail = 0.0, []
+                    # Keep the originally selected radius or drag box instead of re-estimating
+                    self.ball_tracker.reinit_at_current(frame, timestamp)
+                    if self.ball_tracker.samples:
+                        last = self.ball_tracker.samples[-1]
+                        self._last_sample = last
+                        self.goal_detector.set_kicker_side_from_point((last.x, last.y))
+                self._kick_trigger.reset()
+                self._kick_start = None
+                self._kick_speeds_px_s = []
+                self._kick_trail = []
                 self.state = self.STATE_READY
                 self.status_hint = "Hold ball still for 1.0 s to arm..."
 
+    def render_result(self, now: float) -> Optional["np.ndarray"]:
+        """Render the animated hype result screen without re-running tracking."""
+        if self.state != self.STATE_RESULT or self.result_record is None or self._result_base_frame is None:
+            return None
+        elapsed = max(0.0, now - self._result_timestamp)
+        goal_seg = (
+            (self.goal_detector.line_a, self.goal_detector.line_b)
+            if (self.goal_detector is not None and self.debug_mode)
+            else None
+        )
+        return ResultPanel.draw_hype_overlay(
+            self._result_base_frame,
+            self.result_record,
+            self.best_today_score,
+            elapsed,
+            goal_line=goal_seg,
+            for_snapshot=False,
+        )
+
+    def render_frame_overlay(self, frame: "np.ndarray", now: float) -> "np.ndarray":
+        """Redraw UI overlays on an already-processed frame (used when no new camera frame arrived)."""
+        res_img = self.render_result(now)
+        if res_img is not None:
+            return res_img
+        return self._compose_live_display(frame, self._last_sample)
+
     def update(self, frame: "np.ndarray", timestamp: float) -> "np.ndarray":
         # Latch first result and ignore everything until operator presses 'n'
-        if self.state == self.STATE_RESULT and self.result_record is not None and self._result_base_frame is not None:
-            elapsed = max(0.0, timestamp - self._result_timestamp)
-            goal_seg = (
-                (self.goal_detector.line_a, self.goal_detector.line_b)
-                if (self.goal_detector is not None and self.debug_mode)
-                else None
-            )
-            return ResultPanel.draw_hype_overlay(
-                self._result_base_frame,
-                self.result_record,
-                self.best_today_score,
-                elapsed,
-                goal_line=goal_seg,
-                for_snapshot=False,
-            )
-
-        display = frame.copy()
-
-        # Draw goal line during setup or when debug overlay is active
-        if self.debug_mode or self.state == self.STATE_SETUP_GOAL:
-            self._draw_goal_overlay(display)
+        res_img = self.render_result(timestamp)
+        if res_img is not None:
+            return res_img
 
         sample: Optional[BallSample] = None
         if self.state in (self.STATE_SETUP_BALL, self.STATE_READY, self.STATE_TRACKING) and self.ball_tracker.is_initialized:
-            sample = self.ball_tracker.update(frame, timestamp)
+            max_speed_px_s = (
+                self.goal_detector.kmh_to_px_speed(float(CONFIG["MAX_REALISTIC_SPEED_KMH"]))
+                if self.goal_detector is not None
+                else None
+            )
+            sample = self.ball_tracker.update(
+                frame,
+                timestamp,
+                in_flight=(self.state == self.STATE_TRACKING),
+                max_speed_px_s=max_speed_px_s,
+            )
+        self._last_sample = sample
 
         if self.state == self.STATE_SETUP_BALL and self.ball_tracker.is_initialized and self.ball_tracker.is_lost:
             self.status_hint = "Ball lost, click the ball again"
@@ -1538,20 +2219,18 @@ class KickStateMachine:
             self._handle_tracking(frame, sample, timestamp)
 
         # If kick just latched into RESULT, render immediately
-        if self.state == self.STATE_RESULT and self.result_record is not None and self._result_base_frame is not None:
-            goal_seg = (
-                (self.goal_detector.line_a, self.goal_detector.line_b)
-                if (self.goal_detector is not None and self.debug_mode)
-                else None
-            )
-            return ResultPanel.draw_hype_overlay(
-                self._result_base_frame,
-                self.result_record,
-                self.best_today_score,
-                0.0,
-                goal_line=goal_seg,
-                for_snapshot=False,
-            )
+        res_img = self.render_result(timestamp)
+        if res_img is not None:
+            return res_img
+
+        return self._compose_live_display(frame, sample)
+
+    def _compose_live_display(self, frame: "np.ndarray", sample: Optional[BallSample]) -> "np.ndarray":
+        display = frame.copy()
+
+        # Draw goal line during setup or when debug overlay is active
+        if self.debug_mode or self.state == self.STATE_SETUP_GOAL:
+            self._draw_goal_overlay(display)
 
         # Live drag box preview while selecting ball
         if self._ball_drag_start is not None and self._ball_drag_curr is not None:
@@ -1590,24 +2269,30 @@ class KickStateMachine:
 
     def _handle_ready(self, frame: "np.ndarray", sample: Optional[BallSample], timestamp: float) -> None:
         if sample is None or self.ball_tracker.is_lost:
-            self._rest_start, self._at_rest = None, False
+            self._kick_trigger.reset()
             self.status_hint = "Ball lost, click the ball again (or press [B])"
             return
 
-        if sample.speed_px_s <= CONFIG["REST_SPEED_PX_S"]:
-            if self._rest_start is None:
-                self._rest_start = timestamp
-            held = timestamp - self._rest_start
-            if held >= CONFIG["REST_HOLD_SEC"]:
-                self._at_rest = True
-                self.status_hint = "ARMED! Visitor may take ONE penalty kick now."
-            else:
-                self.status_hint = f"Hold ball still ({held:.1f} / {CONFIG['REST_HOLD_SEC']:.1f} s)..."
-        elif self._at_rest and sample.speed_px_s >= CONFIG["KICK_SPEED_PX_S"]:
+        event, held = self._kick_trigger.update(
+            sample.x, sample.y, sample.radius, sample.speed_px_s, timestamp
+        )
+        if event == "HOLDING":
+            self.status_hint = f"Hold ball still ({held:.1f} / {CONFIG['REST_HOLD_SEC']:.1f} s)..."
+        elif event == "ARMED":
+            self.status_hint = "ARMED! Visitor may take ONE penalty kick now."
+        elif event == "KICK":
             self.state = self.STATE_TRACKING
             self._kick_start = timestamp
-            self._peak_speed_px_s = sample.speed_px_s
-            prev_pts = [(s.x, s.y) for s in list(self.ball_tracker.samples)[-2:]]
+            self._kick_speeds_px_s = []
+            if not sample.predicted and sample.speed_px_s > 0.0:
+                self._kick_speeds_px_s.append(sample.speed_px_s)
+            prev_pts: List[Tuple[float, float]] = []
+            if self._kick_trigger.rest_anchor is not None:
+                prev_pts.append(self._kick_trigger.rest_anchor)
+            for s in list(self.ball_tracker.samples)[-2:]:
+                pt = (s.x, s.y)
+                if not prev_pts or math.hypot(pt[0] - prev_pts[-1][0], pt[1] - prev_pts[-1][1]) > 1.0:
+                    prev_pts.append(pt)
             self._kick_trail = prev_pts if prev_pts else [(sample.x, sample.y)]
             self.status_hint = "TRACKING KICK..."
             if self.goal_detector is not None and len(self._kick_trail) >= 2:
@@ -1620,15 +2305,18 @@ class KickStateMachine:
                 if crossing is not None:
                     self._latch_result(frame, crossing, timestamp)
         else:
-            self._rest_start, self._at_rest = None, False
             self.status_hint = "Ball moved before settling. Keep ball still for 1.0 s..."
 
     def _handle_tracking(self, frame: "np.ndarray", sample: Optional[BallSample], timestamp: float) -> None:
-        assert self.goal_detector is not None
+        if self.goal_detector is None:
+            self.state = self.STATE_SETUP_GOAL
+            self.status_hint = "Goal line not set. Click left post, then right post (at the same height)."
+            return
+
         if sample is not None:
             self._kick_trail.append((sample.x, sample.y))
-            if not sample.predicted and sample.speed_px_s > self._peak_speed_px_s:
-                self._peak_speed_px_s = sample.speed_px_s
+            if not sample.predicted and sample.speed_px_s > 0.0:
+                self._kick_speeds_px_s.append(sample.speed_px_s)
             if len(self._kick_trail) >= 2:
                 crossing = self.goal_detector.check_crossing(
                     self._kick_trail[-2],
@@ -1656,30 +2344,34 @@ class KickStateMachine:
                 self.ball_tracker.initial_radius,
                 timed_out=True,
             )
-            assert timeout_res is not None
+            if timeout_res is None:
+                timeout_res = CrossingResult("MISS", None, None, "Off target")
             self._latch_result(frame, timeout_res, timestamp)
 
     def _latch_result(self, frame: "np.ndarray", crossing: CrossingResult, timestamp: float) -> None:
-        assert self.goal_detector is not None
+        if self.goal_detector is None:
+            self.state = self.STATE_SETUP_GOAL
+            self.status_hint = "Goal line not set. Click left post, then right post (at the same height)."
+            return
+
+        # Visitor-facing outcomes are strictly GOAL, WIDE, and MISS (never OVER)
         verdict = "WIDE" if crossing.verdict == "OVER" else crossing.verdict
+        detail_label = "Wide of post" if crossing.verdict == "OVER" else crossing.detail_label
 
-        speed_kmh = self.goal_detector.px_speed_to_kmh(self._peak_speed_px_s)
-        score = ResultPanel.compute_score(verdict, speed_kmh, crossing.t_along_line)
-        rank = get_rank_title(int(score), verdict=verdict)
-
+        speeds_kmh = [self.goal_detector.px_speed_to_kmh(v) for v in self._kick_speeds_px_s]
+        speed_kmh = compute_robust_peak_speed_kmh(speeds_kmh)
+        breakdown = ResultPanel.compute_score_breakdown(verdict, speed_kmh, crossing.t_along_line)
+        score = breakdown.final
+        rank = get_rank_title(score, verdict=verdict)
         speed_word = get_speed_word(speed_kmh)
-        detail = f"{speed_kmh:.0f} km/h - {speed_word} | {crossing.detail_label}"
+        detail = f"{speed_kmh:.0f} km/h - {speed_word} | {detail_label}"
+        tip_line = select_result_tip(verdict, breakdown.power, breakdown.accuracy)
 
-        sub_scores = (score.outcome, score.power, score.placement)
-        tip = get_tip(verdict, score.power, score.placement)
-
-        self.today_scores.append(int(score))
-        self.best_today_score = max(self.best_today_score, int(score))
-
-        rank_today = ""
-        if CONFIG.get("SHOW_RANK_TODAY", False) and verdict == "GOAL":
-            rank_n, rank_m = compute_rank_today(int(score), self.today_scores)
-            rank_today = f"#{rank_n} of {rank_m} today"
+        # Compute today's rank including this kick (shown on GOAL only when SHOW_RANK_TODAY=True)
+        rank_today_text = ""
+        if verdict == "GOAL" and bool(CONFIG["SHOW_RANK_TODAY"]):
+            rank_num, total_today = compute_rank_today(score, self._today_scores + [score])
+            rank_today_text = f"#{rank_num} of {total_today} today"
 
         rec = PenaltyRecord(
             timestamp_iso=datetime.now().isoformat(timespec="seconds"),
@@ -1690,13 +2382,17 @@ class KickStateMachine:
             detail_line=detail,
             crossing_point=crossing.crossing_point,
             trail=list(self._kick_trail),
-            sub_scores=sub_scores,
-            tip=tip,
-            rank_today=rank_today,
+            outcome_score=breakdown.outcome,
+            power_score=breakdown.power,
+            accuracy_score=breakdown.accuracy,
+            speed_word=speed_word,
+            tip_line=tip_line,
+            rank_today_text=rank_today_text,
         )
         self.result_record = rec
         self._result_base_frame = frame.copy()
         self._result_timestamp = timestamp
+        self.best_today_score = max(self.best_today_score, score)
         self.state = self.STATE_RESULT
         self.status_hint = f"{rec.result} — {rec.score}/100 ({rec.rank_title}). Press [N] for next visitor."
 
@@ -1709,6 +2405,8 @@ class KickStateMachine:
             for_snapshot=True,
         )
         csv_path, snap_path = ResultPanel.save_outputs(rec, snapshot_img)
+        # Keep in-memory daily list updated after saving (fallback if CSV is missing/locked)
+        self._today_scores.append(score)
         print(
             f"[{rec.timestamp_iso}] {rec.result} | {rec.detail_line} | "
             f"Score: {rec.score}/100 ({rec.rank_title}) | "
@@ -1723,13 +2421,13 @@ class KickStateMachine:
             cv2.line(frame, a, b, (0, 235, 110), 3, cv2.LINE_AA)
             cv2.circle(frame, a, 7, (0, 255, 255), -1, cv2.LINE_AA)
             cv2.circle(frame, b, 7, (0, 255, 255), -1, cv2.LINE_AA)
-            _draw_text(frame, "Left post", (a[0] + 10, a[1] + 4), 0.52, (0, 255, 255), 2)
-            _draw_text(frame, "Right post (x=0)", (b[0] + 10, max(24, b[1] - 6)), 0.52, (0, 255, 110), 2)
+            _draw_text(frame, "Left", (a[0] + 10, a[1] + 4), 0.52, (0, 255, 255), 2)
+            _draw_text(frame, "Right (x=0)", (b[0] + 10, max(24, b[1] - 6)), 0.52, (0, 255, 110), 2)
             return
 
         for idx, pt in enumerate(self.goal_clicks):
             cv2.circle(frame, pt, 7, (0, 235, 110), -1, cv2.LINE_AA)
-            _draw_text(frame, "Left post" if idx == 0 else "Right post", (pt[0] + 10, pt[1] - 6), 0.55, (0, 235, 110), 2)
+            _draw_text(frame, "Left" if idx == 0 else "Right", (pt[0] + 10, pt[1] - 6), 0.55, (0, 235, 110), 2)
 
     def _draw_status_bar(self, frame: "np.ndarray") -> None:
         h, w = frame.shape[:2]
@@ -1739,7 +2437,7 @@ class KickStateMachine:
         colors = {
             self.STATE_SETUP_GOAL: (255, 175, 40),
             self.STATE_SETUP_BALL: (255, 210, 60),
-            self.STATE_READY: (60, 220, 110) if self._at_rest else (90, 180, 255),
+            self.STATE_READY: (60, 220, 110) if self._kick_trigger.is_armed else (90, 180, 255),
             self.STATE_TRACKING: (60, 140, 255),
             self.STATE_RESULT: (190, 120, 255),
         }
@@ -1750,16 +2448,16 @@ class KickStateMachine:
         _draw_text(frame, dbg, (max(182, w - 165), h - 18), 0.48, (180, 200, 220), 1)
 
 
-def build_camera_error_frame(camera_index: int) -> "np.ndarray":
+def build_camera_error_frame(camera_source: Union[int, str]) -> "np.ndarray":
     img = np.zeros((CONFIG["ERROR_FRAME_HEIGHT"], CONFIG["ERROR_FRAME_WIDTH"], 3), dtype=np.uint8)
     img[:] = (22, 24, 30)
     h = img.shape[0]
     _draw_text(img, CameraStream.ERROR_MESSAGE, (90, h // 2 - 20), 1.0, (80, 90, 245), 2)
     _draw_text(
         img,
-        f"Camera index: {camera_index}   |   Press [R] to retry   |   Press [Q] to quit",
+        f"Camera source: {camera_source}   |   Auto-retrying...   |   [R] Retry now   |   [Q] Quit",
         (90, h // 2 + 30),
-        0.72,
+        0.68,
         (215, 222, 232),
         1,
     )
@@ -1770,12 +2468,14 @@ def build_camera_error_frame(camera_index: int) -> "np.ndarray":
 # Self-test (--selftest)
 # =============================================================================
 def run_selftest() -> int:
-    """Verify segment intersection on the 4 core cases plus WIDE/OVER & scoring bounds."""
-    print("Running GoalLineDetector & scoring self-tests...")
+    """Verify geometry, scoring, sub-scores, speed words, titles, tips, rank, kick trigger, jump gate & HSV."""
+    print("Running GoalLineDetector, kick-trigger, jump-gate & result-analysis self-tests...")
+    # Legacy vertical-post detector (explicitly force_two_post=False so existing test #5 stays intact)
     detector = GoalLineDetector(
         line_a=(500.0, 560.0),
         line_b=(500.0, 240.0),
         goal_width_m=2.0,
+        force_two_post=False,
     )
     detector.set_kicker_side_from_point((150.0, 520.0))
 
@@ -1787,106 +2487,166 @@ def run_selftest() -> int:
     r_jump = detector.check_crossing((310.0, 310.0), (680.0, 270.0))
     # 4. Back-crossing (rebound exiting goal must NOT count)
     r_back = detector.check_crossing((540.0, 400.0), (460.0, 405.0))
-    # Extra: OVER crossbar and WIDE past bottom/side
+    # Extra: legacy vertical-post OVER and WIDE
     r_over = detector.check_crossing((450.0, 170.0), (550.0, 130.0))
     r_wide = detector.check_crossing((470.0, 610.0), (530.0, 610.0))
 
-    # Scoring checks: MISS must stay < 40; corner GOAL > dead-centre GOAL
+    # Scoring checks: MISS must stay < 40; corner GOAL > dead-centre GOAL (backward compatible int return)
     miss_score = ResultPanel.compute_score("MISS", 110.0, None)
     centre_goal = ResultPanel.compute_score("GOAL", 72.0, 0.50)
     corner_goal = ResultPanel.compute_score("GOAL", 72.0, 0.96)
 
-    # 9 & 10. Unchanged score formulas & sub-scores breakdown
-    sc_g20 = ResultPanel.compute_score("GOAL", 20.0, 0.50)
-    sc_g40 = ResultPanel.compute_score("GOAL", 40.0, 0.90)
-    sc_g70 = ResultPanel.compute_score("GOAL", 70.0, 0.95)
-    sc_w60 = ResultPanel.compute_score("WIDE", 60.0, -0.10)
-    sc_m60 = ResultPanel.compute_score("MISS", 60.0, None)
+    # 9. Kick detection: arm despite 60 FPS jitter, then slow first launch frame must NOT disarm
+    trigger = KickTriggerDetector()
+    radius = 20.0
+    t = 0.0
+    armed_ok = False
+    for i in range(70):
+        jitter_x = 200.0 + (1.0 if i % 2 == 0 else -1.0)
+        ev, _ = trigger.update(jitter_x, 500.0, radius, 40.0, t)
+        t += 1.0 / 60.0
+        if ev == "ARMED":
+            armed_ok = True
+    ev_slow1, _ = trigger.update(216.0, 500.0, radius, 90.0, t)
+    t += 1.0 / 30.0
+    ev_slow2, _ = trigger.update(234.0, 500.0, radius, 110.0, t)
+    kick_detect_ok = armed_ok and (ev_slow1 == "ARMED") and trigger.is_armed and (ev_slow2 == "KICK")
 
-    score_tests_ok = (
-        int(sc_g20) == 47 and
-        int(sc_g40) == 73 and
-        int(sc_g70) == 87 and
-        int(sc_w60) == 40 and
-        int(sc_m60) == 19
+    # 10. Jump gate: reject unrealistic teleport across goal line, accept realistic 90 km/h frame
+    max_px_s = detector.kmh_to_px_speed(float(CONFIG["MAX_REALISTIC_SPEED_KMH"]))
+    gate_accept_fast = passes_jump_gate(
+        prev_xy=(260.0, 400.0),
+        vx=3800.0,
+        vy=-100.0,
+        dt=1.0 / 30.0,
+        cand_xy=(390.0, 396.0),
+        ball_radius=20.0,
+        max_speed_px_s=max_px_s,
+        in_flight=True,
+    )
+    gate_reject_glitch = not passes_jump_gate(
+        prev_xy=(150.0, 400.0),
+        vx=50.0,
+        vy=0.0,
+        dt=1.0 / 30.0,
+        cand_xy=(560.0, 390.0),
+        ball_radius=20.0,
+        max_speed_px_s=max_px_s,
+        in_flight=False,
+    )
+    jump_gate_ok = gate_accept_fast and gate_reject_glitch
+
+    # 11. Robust peak speed (ignores single outlier spike) & hard realistic speed cap
+    robust_no_spike = compute_robust_peak_speed_kmh([45.0, 62.0, 65.0, 64.0, 340.0])
+    robust_capped = compute_robust_peak_speed_kmh([220.0, 240.0, 260.0])
+    speed_cap_ok = (
+        abs(robust_no_spike - 65.0) < 1e-6
+        and robust_capped == float(CONFIG["MAX_REALISTIC_SPEED_KMH"])
     )
 
-    sub_tests_ok = (
-        sc_g20.outcome == 100 and sc_g20.power == 6 and sc_g20.placement == 35 and
-        sc_g40.outcome == 100 and sc_g40.power == 31 and sc_g40.placement == 87 and
-        sc_g70.outcome == 100 and sc_g70.power == 69 and sc_g70.placement == 94 and
-        sc_w60.outcome == 30 and sc_w60.power == 56 and sc_w60.placement == 33 and
-        sc_m60.outcome == 0 and sc_m60.power == 56 and sc_m60.placement == 0
+    # 12. HSV colour model: white ball ignores hue (0..179), red ball wraps with 2 ranges
+    is_white, white_ranges = compute_hsv_ranges(med_h=12.0, med_s=18.0, med_v=225.0)
+    is_red_white, red_ranges = compute_hsv_ranges(med_h=4.0, med_s=210.0, med_v=190.0)
+    colour_model_ok = (
+        is_white
+        and len(white_ranges) == 1
+        and white_ranges[0][0][0] == 0
+        and white_ranges[0][1][0] == 179
+        and (not is_red_white)
+        and len(red_ranges) == 2
     )
 
-    f_sc, out_s, pow_s, acc_s = sc_g70
-    unpack_ok = (f_sc == 87 and out_s == 100 and pow_s == 69 and acc_s == 94)
-
-    # 11. Speed bands check
-    speed_bands_ok = (
-        get_speed_word(20.0) == "Gentle" and
-        get_speed_word(34.9) == "Gentle" and
-        get_speed_word(35.0) == "Solid" and
-        get_speed_word(50.0) == "Solid" and
-        get_speed_word(55.0) == "Powerful" and
-        get_speed_word(62.0) == "Powerful" and
-        get_speed_word(74.9) == "Powerful" and
-        get_speed_word(75.0) == "Rocket" and
-        get_speed_word(90.0) == "Rocket"
+    # 13. Two-post goal model: default FORCE_TWO_POST_MODE never returns OVER and uses Left/Centre/Right
+    two_post = GoalLineDetector(line_a=(480.0, 560.0), line_b=(520.0, 240.0), goal_width_m=2.0)
+    two_post.set_kicker_side_from_point((150.0, 400.0))
+    tp_past_b = two_post.check_crossing((470.0, 170.0), (570.0, 170.0))
+    tp_left = two_post.check_crossing((450.0, 520.0), (530.0, 520.0))
+    tp_centre = two_post.check_crossing((450.0, 400.0), (550.0, 400.0))
+    tp_right = two_post.check_crossing((450.0, 280.0), (570.0, 280.0))
+    two_post_ok = (
+        (not two_post.is_vertical_post)
+        and tp_past_b is not None and tp_past_b.verdict == "WIDE"
+        and tp_left is not None and tp_left.detail_label == "Left corner"
+        and tp_centre is not None and tp_centre.detail_label == "Centre"
+        and tp_right is not None and tp_right.detail_label == "Right corner"
     )
 
-    # 12. Titles check
+    # 14. Unchanged final scores across reference cases
+    s_g20 = ResultPanel.compute_score("GOAL", 20.0, 0.50)
+    s_g40 = ResultPanel.compute_score("GOAL", 40.0, 0.90)
+    s_g70 = ResultPanel.compute_score("GOAL", 70.0, 0.95)
+    s_w60 = ResultPanel.compute_score("WIDE", 60.0, -0.10)
+    s_m60 = ResultPanel.compute_score("MISS", 60.0, None)
+    unchanged_scores_ok = (
+        s_g20 == 47 and s_g40 == 73 and s_g70 == 87 and s_w60 == 40 and s_m60 == 19
+    )
+
+    # 15. Returned sub-scores breakdown
+    bd = ResultPanel.compute_score("GOAL", 70.0, 0.95, return_breakdown=True)
+    bd_wide = ResultPanel.compute_score_breakdown("WIDE", 60.0, -0.10)
+    bd_miss = ResultPanel.compute_score_breakdown("MISS", 60.0, None)
+    subscores_ok = (
+        isinstance(bd, ScoreBreakdown)
+        and bd.final == 87
+        and abs(bd.outcome - 100.0) < 1e-6
+        and abs(bd.power - 68.75) < 1e-6
+        and abs(bd.accuracy - 93.5) < 1e-6
+        and bd_wide.final == 40 and abs(bd_wide.outcome - 30.0) < 1e-6
+        and bd_miss.final == 19 and bd_miss.outcome == 0.0 and bd_miss.accuracy == 0.0
+    )
+
+    # 16. Speed-word bands
+    speed_words_ok = (
+        get_speed_word(20.0) == "Gentle"
+        and get_speed_word(34.9) == "Gentle"
+        and get_speed_word(35.0) == "Solid"
+        and get_speed_word(54.9) == "Solid"
+        and get_speed_word(55.0) == "Powerful"
+        and get_speed_word(74.9) == "Powerful"
+        and get_speed_word(75.0) == "Rocket"
+        and get_speed_word(110.0) == "Rocket"
+    )
+
+    # 17. Rank title per outcome (GOAL keeps score bands; WIDE -> SO CLOSE; MISS -> TRY AGAIN)
     titles_ok = (
-        get_rank_title(95, "GOAL") == "LEGEND" and
-        get_rank_title(80, "GOAL") == "STRIKER" and
-        get_rank_title(60, "GOAL") == "RISING STAR" and
-        get_rank_title(40, "GOAL") == "WEEKEND PLAYER" and
-        get_rank_title(20, "GOAL") == "KEEP PRACTISING" and
-        get_rank_title(50, "WIDE") == "SO CLOSE" and
-        get_rank_title(90, "WIDE") == "SO CLOSE" and
-        get_rank_title(39, "MISS") == "TRY AGAIN" and
-        get_rank_title(10, "MISS") == "TRY AGAIN"
+        get_rank_title(92, "GOAL") == "LEGEND"
+        and get_rank_title(80, "GOAL") == "STRIKER"
+        and get_rank_title(60, "GOAL") == "RISING STAR"
+        and get_rank_title(40, "GOAL") == "WEEKEND PLAYER"
+        and get_rank_title(20, "GOAL") == "KEEP PRACTISING"
+        and get_rank_title(80) == "STRIKER"  # Backward-compatible call without verdict
+        and get_rank_title(55, "WIDE") == "SO CLOSE"
+        and get_rank_title(39, "MISS") == "TRY AGAIN"
     )
 
-    # 13. Tips selection check
-    tip_wide = get_tip("WIDE", 50, 50)
-    tip_miss = get_tip("MISS", 50, 50)
-    tip_low_pow = get_tip("GOAL", 40, 65)
-    tip_low_acc = get_tip("GOAL", 65, 40)
-    tip_tie = get_tip("GOAL", 50, 50)
-    tip_high = get_tip("GOAL", 75, 80)
-    tip_high2 = get_tip("GOAL", 90, 90)
-
+    # 18. Tip selection for all 5 rules (including tie going to Power & both >= threshold)
+    tip_wide = select_result_tip("WIDE", 60.0, 20.0)
+    tip_miss = select_result_tip("MISS", 60.0, 0.0)
+    tip_goal_pow = select_result_tip("GOAL", 40.0, 80.0)
+    tip_goal_tie = select_result_tip("GOAL", 60.0, 60.0)  # tie -> Power
+    tip_goal_acc = select_result_tip("GOAL", 80.0, 45.0)
+    tip_goal_high = select_result_tip("GOAL", 75.0, 82.0)
     tips_ok = (
-        tip_wide == "Point your standing foot at your target and keep your head still." and
-        tip_miss == "Try again: pick your corner before the run-up and aim inside the posts." and
-        tip_low_pow == "Strike through the middle of the ball and follow through." and
-        tip_low_acc == "Aim for the corners. The keeper covers the middle." and
-        tip_tie == "Aim for the corners. The keeper covers the middle." and
-        tip_high == "Now go for the very corner for the maximum score." and
-        tip_high2 == "Now go for the very corner for the maximum score."
+        tip_wide == "Point your standing foot at your target and keep your head still."
+        and tip_miss == "Try again: pick your corner before the run-up and aim inside the posts."
+        and tip_goal_pow == "Strike through the middle of the ball and follow through."
+        and tip_goal_tie == "Strike through the middle of the ball and follow through."
+        and tip_goal_acc == "Aim for the corners. The keeper covers the middle."
+        and tip_goal_high == "Now go for the very corner for the maximum score."
     )
 
-    # 14. Rank Today check
-    sample_today = [85, 70, 50]
-    n1, m1 = compute_rank_today(90, sample_today + [90])
-    n2, m2 = compute_rank_today(75, sample_today + [75])
-    n3, m3 = compute_rank_today(70, sample_today + [70])
-    n4, m4 = compute_rank_today(40, sample_today + [40])
-
-    rank_ok = (
-        n1 == 1 and m1 == 4 and
-        n2 == 2 and m2 == 4 and
-        n3 == 2 and m3 == 4 and
-        n4 == 4 and m4 == 4
+    # 19. Rank today calculation with sample rows (including ties and empty fallback)
+    sample_rows = [47, 73, 87, 62]
+    rank_top = compute_rank_today(90, sample_rows + [90])       # #1 of 5
+    rank_mid = compute_rank_today(73, sample_rows + [73])       # #2 of 5 (only 87 higher)
+    rank_low = compute_rank_today(40, sample_rows + [40])       # #5 of 5
+    rank_empty = compute_rank_today(65, [])                     # fallback (1, 1)
+    rank_today_ok = (
+        rank_top == (1, 5)
+        and rank_mid == (2, 5)
+        and rank_low == (5, 5)
+        and rank_empty == (1, 1)
     )
-
-    # 15. Force two-post mode check
-    old_force = CONFIG.get("FORCE_TWO_POST_MODE", False)
-    CONFIG["FORCE_TWO_POST_MODE"] = True
-    det_forced = GoalLineDetector((500.0, 560.0), (500.0, 240.0), 2.0)
-    forced_ok = not det_forced.is_vertical_post
-    CONFIG["FORCE_TWO_POST_MODE"] = old_force
 
     cases = [
         ("1. Clear crossing -> GOAL", r_clear is not None and r_clear.verdict == "GOAL"),
@@ -1897,13 +2657,17 @@ def run_selftest() -> int:
         ("6. Crossing beyond post end -> WIDE", r_wide is not None and r_wide.verdict == "WIDE"),
         ("7. Scoring: MISS stays strictly below 40", miss_score < 40),
         ("8. Scoring: Corner GOAL beats centre GOAL", corner_goal > centre_goal),
-        ("9. Scoring: Unchanged final score values", score_tests_ok),
-        ("10. Scoring: Sub-scores breakdown & unpacking", sub_tests_ok and unpack_ok),
-        ("11. Speed: Descriptor bands (Gentle/Solid/Powerful/Rocket)", speed_bands_ok),
-        ("12. Titles: Outcome-based titles (GOAL/WIDE/MISS)", titles_ok),
-        ("13. Tips: Selection rules for WIDE, MISS & GOAL sub-scores", tips_ok),
-        ("14. Rank Today: Calculation with sample rows", rank_ok),
-        ("15. Goal Mode: FORCE_TWO_POST_MODE forces horizontal path", forced_ok),
+        ("9. Kick detection: jitter-safe arming & slow first launch frame triggers", kick_detect_ok),
+        ("10. Jump gate: accepts 90 km/h kick & rejects glitch teleport", jump_gate_ok),
+        ("11. Speed sanity: median top-N ignores spike & caps at realistic max", speed_cap_ok),
+        ("12. Colour model: white ball full-hue & red ball 0/179 wrap-around", colour_model_ok),
+        ("13. Two-post mode: forces horizontal path (no OVER, Left/Centre/Right)", two_post_ok),
+        ("14. Reference scores unchanged (47, 73, 87, 40, 19)", unchanged_scores_ok),
+        ("15. Score breakdown returns Outcome, Power & Accuracy sub-scores", subscores_ok),
+        ("16. Speed-word bands (Gentle / Solid / Powerful / Rocket)", speed_words_ok),
+        ("17. Rank title by outcome (GOAL bands, WIDE->SO CLOSE, MISS->TRY AGAIN)", titles_ok),
+        ("18. Coaching tip selection across all 5 rules & Power tie-break", tips_ok),
+        ("19. Daily rank calculation (#N of M today) & empty fallback", rank_today_ok),
     ]
     passed = 0
     for name, ok in cases:
@@ -1917,17 +2681,50 @@ def run_selftest() -> int:
 # 6. main() — CLI entry point & live OpenCV loop
 # =============================================================================
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Live single-camera football penalty-kick booth (CPU-only).")
-    p.add_argument("--camera", type=int, default=0, help="Camera index (default: 0).")
+    max_scan = CONFIG["CAMERA_SCAN_MAX_INDEX"]
+    p = argparse.ArgumentParser(
+        description=(
+            "Live single-camera football penalty-kick booth (CPU-only). "
+            "Set the goal by clicking left post, then right post (at the same height)."
+        )
+    )
+    p.add_argument(
+        "--camera",
+        type=str,
+        default="0",
+        help="Camera index (e.g. 0, 1) OR stream URL (e.g. http://.../video or rtsp://...). Default: 0.",
+    )
     p.add_argument(
         "--goal-width",
+        "--goal-line-length",
+        dest="goal_width",
         type=float,
         default=CONFIG["DEFAULT_GOAL_WIDTH_M"],
-        help="Real distance in metres between the two posts (default: 2.0).",
+        help="Real distance in metres between the two posts (left post to right post; default: 2.0).",
     )
-    p.add_argument("--list-cameras", action="store_true", help="List working camera indices 0-5 and exit.")
-    p.add_argument("--selftest", action="store_true", help="Run segment-intersection self-tests and exit.")
+    p.add_argument(
+        "--list-cameras",
+        action="store_true",
+        help=f"List working camera indices 0-{max_scan} and exit.",
+    )
+    p.add_argument("--selftest", action="store_true", help="Run built-in self-tests and exit.")
     return p.parse_args()
+
+
+def _draw_low_fps_warning(display: "np.ndarray", fps: float) -> None:
+    """Always-visible warning banner when measured camera FPS is below threshold."""
+    h, w = display.shape[:2]
+    msg = f"LOW CAMERA FPS ({fps:.1f} < {CONFIG['LOW_FPS_WARNING_THRESHOLD']:.0f}) - Fast kicks may be missed!"
+    (tw, th), _ = cv2.getTextSize(msg, cv2.FONT_HERSHEY_SIMPLEX, 0.58, 2)
+    x1 = max(12, (w - tw) // 2 - 14)
+    y1 = 10
+    x2 = min(w - 12, x1 + tw + 28)
+    y2 = y1 + th + 18
+    overlay = display.copy()
+    cv2.rectangle(overlay, (x1, y1), (x2, y2), (18, 28, 175), -1)
+    cv2.addWeighted(overlay, 0.85, display, 0.15, 0, display)
+    cv2.rectangle(display, (x1, y1), (x2, y2), (0, 210, 255), 2)
+    _draw_text(display, msg, (x1 + 14, y1 + th + 9), 0.58, (255, 255, 255), 2)
 
 
 def main() -> int:
@@ -1941,54 +2738,97 @@ def main() -> int:
         list_available_cameras()
         return 0
 
-    stream = CameraStream(args.camera)
+    camera_source = parse_camera_source(args.camera)
+    stream = CameraStream(camera_source)
     stream.start()
     fsm = KickStateMachine(goal_width_m=args.goal_width)
     latest: List[Optional["np.ndarray"]] = [None]
     latest_ts: List[float] = [time.perf_counter()]
+    ui_dirty: List[bool] = [True]
 
     def on_mouse(event: int, x: int, y: int, _flags: int, _param: object) -> None:
         if latest[0] is not None:
-            fsm.on_mouse(event, x, y, latest[0], latest_ts[0])
+            try:
+                fsm.on_mouse(event, x, y, latest[0], latest_ts[0])
+                ui_dirty[0] = True
+            except Exception as exc:
+                print(f"[Error] Mouse handler exception: {exc}")
+                traceback.print_exc()
+                fsm.recover_from_error()
+                ui_dirty[0] = True
 
     win = CONFIG["WINDOW_NAME"]
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
     cv2.setMouseCallback(win, on_mouse)
 
+    last_processed_frame_id: int = -1
+    last_display: Optional["np.ndarray"] = None
+
     try:
         while True:
-            ok, frame, ts = stream.read()
-            if not ok or frame is None:
-                display = build_camera_error_frame(args.camera)
-                latest[0] = None
-            else:
-                latest[0], latest_ts[0] = frame, ts
-                display = fsm.update(frame, ts)
-                if fsm.state != KickStateMachine.STATE_RESULT and fsm.debug_mode:
-                    _draw_text(
-                        display,
-                        f"LIVE {stream.fps:.0f} FPS | {fsm.ball_tracker.tracker_mode}",
-                        (14, 28),
-                        0.56,
-                        (230, 236, 242),
-                        1,
-                    )
+            try:
+                now = time.perf_counter()
+                ok, frame, ts, frame_id = stream.read()
+                if not ok or frame is None:
+                    display = build_camera_error_frame(camera_source)
+                    latest[0] = None
+                    last_display = display
+                    cv2.imshow(win, display)
+                    stream.maybe_auto_retry(now)
+                else:
+                    latest[0], latest_ts[0] = frame, ts
+                    is_new_frame = frame_id != last_processed_frame_id
+                    if is_new_frame:
+                        last_processed_frame_id = frame_id
+                        display = fsm.update(frame, ts)
+                        ui_dirty[0] = False
+                    elif fsm.state == KickStateMachine.STATE_RESULT or ui_dirty[0] or last_display is None:
+                        # No new camera frame: skip tracker update, but keep animations & UI clicks responsive
+                        display = fsm.render_frame_overlay(frame, now)
+                        ui_dirty[0] = False
+                    else:
+                        display = last_display
 
-            cv2.imshow(win, display)
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord("q") or key == 27:
-                break
-            elif key == ord("r"):
-                stream.retry()
-            elif key in (ord(" "), ord("n"), ord("g"), ord("b"), ord("d")):
-                fsm.on_key(key, latest[0], latest_ts[0])
+                    if is_new_frame or display is not last_display:
+                        if fsm.state != KickStateMachine.STATE_RESULT:
+                            if fsm.debug_mode:
+                                _draw_text(
+                                    display,
+                                    f"LIVE {stream.fps:.0f} FPS | {fsm.ball_tracker.tracker_mode}",
+                                    (14, 28),
+                                    0.56,
+                                    (230, 236, 242),
+                                    1,
+                                )
+                            if stream.is_low_fps:
+                                _draw_low_fps_warning(display, stream.fps)
+                        last_display = display
+                    cv2.imshow(win, last_display)
 
-            if cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1:
-                break
+                key = cv2.waitKey(1) & 0xFF
+                if key != 255:
+                    key_char = chr(key).lower() if 0 <= key < 128 else ""
+                    if key_char == "q" or key == 27:
+                        break
+                    elif key_char == "r":
+                        stream.retry()
+                        ui_dirty[0] = True
+                    elif key_char in (" ", "n", "g", "b", "d"):
+                        fsm.on_key(key, latest[0], latest_ts[0])
+                        ui_dirty[0] = True
+
+                if cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1:
+                    break
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                print(f"[Error] Live loop exception (recovering): {exc}")
+                traceback.print_exc()
+                fsm.recover_from_error()
+                ui_dirty[0] = True
+                time.sleep(0.02)
     except KeyboardInterrupt:
         pass
-    except Exception as exc:
-        print(f"Unexpected runtime error: {exc}")
     finally:
         stream.stop()
         try:

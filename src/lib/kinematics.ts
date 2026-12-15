@@ -2,6 +2,7 @@ import type {
   BallDetection,
   BallSummary,
   CalibrationData,
+  GoalDetectionResult,
   PerformanceScorecard,
   Point2D,
   PoseFrameData,
@@ -462,10 +463,100 @@ export function computePerformanceScorecard(
     techniqueScore,
     powerScore,
     overallScore,
+    rawOverallScore: overallScore,
+    missPenaltyApplied: false,
+    kickAgain: false,
+    kickAgainReason: null,
     ballPowerSubindex: ballSub !== null ? Math.round(ballSub * 10) / 10 : null,
     footPowerSubindex: footSub !== null ? Math.round(footSub * 10) / 10 : null,
     powerUsedCalibratedKmh: usedCalibratedKmh,
     notes,
     disclaimer: PROVISIONAL_SCORE_DISCLAIMER,
+  };
+}
+
+export const MISS_PENALTY_DEFAULTS = {
+  factorHigh: 0.5,
+  capHigh: 40,
+  factorMedium: 0.7,
+  capMedium: 55,
+  factorLow: 1.0,
+  capLow: 100,
+} as const;
+
+export function roundHalfUp(value: number): number {
+  return Math.floor(value + 0.5 + 1e-9);
+}
+
+export function isResultUnconfirmed(
+  goalResult: GoalDetectionResult | null | undefined
+): boolean {
+  if (!goalResult) return false;
+  if (goalResult.status === 'UNCERTAIN') return true;
+  if (goalResult.status === 'NO_GOAL') {
+    if (goalResult.confidence === 'LOW') return true;
+    if (goalResult.diagnostics?.inFlightFrames === 0) return true;
+  }
+  return false;
+}
+
+export function applyMissPenalty(
+  scorecard: PerformanceScorecard,
+  goalResult: GoalDetectionResult | null | undefined,
+  cfg = MISS_PENALTY_DEFAULTS
+): PerformanceScorecard {
+  if (!goalResult) return scorecard;
+
+  const rawOverall =
+    scorecard.rawOverallScore !== undefined && scorecard.rawOverallScore !== null
+      ? scorecard.rawOverallScore
+      : scorecard.overallScore;
+
+  if (isResultUnconfirmed(goalResult)) {
+    const reason =
+      goalResult.status === 'NO_GOAL' &&
+      goalResult.diagnostics?.inFlightFrames === 0
+        ? 'Result could not be confirmed (no in-flight ball movement detected). Please kick again.'
+        : 'Result could not be confirmed (ball path unclear). Please kick again.';
+    return {
+      ...scorecard,
+      overallScore: null,
+      rawOverallScore: rawOverall,
+      missPenaltyApplied: false,
+      kickAgain: true,
+      kickAgainReason: reason,
+      notes: [...scorecard.notes, reason],
+    };
+  }
+
+  if (scorecard.overallScore === null || rawOverall === null) return scorecard;
+  if (goalResult.status !== 'NO_GOAL') return scorecard;
+
+  let factor: number;
+  let cap: number;
+  if (goalResult.confidence === 'HIGH') {
+    factor = cfg.factorHigh;
+    cap = cfg.capHigh;
+  } else if (goalResult.confidence === 'MEDIUM') {
+    factor = cfg.factorMedium;
+    cap = cfg.capMedium;
+  } else {
+    return scorecard;
+  }
+
+  const scaled = roundHalfUp(rawOverall * factor);
+  const penalised = Math.max(0, Math.min(rawOverall, Math.min(cap, scaled)));
+
+  return {
+    ...scorecard,
+    overallScore: penalised,
+    rawOverallScore: rawOverall,
+    missPenaltyApplied: true,
+    kickAgain: false,
+    kickAgainReason: null,
+    notes: [
+      ...scorecard.notes,
+      `Missed goal: Overall reduced (${rawOverall} -> ${penalised}).`,
+    ],
   };
 }

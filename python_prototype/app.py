@@ -1299,6 +1299,7 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
             except Exception as exc:
                 return [], f"Analysis failed: {exc}", {}, f"Analysis failed: {exc}", gr.update(visible=False), STATE_ERROR, f"**Booth State:** `{STATE_ERROR}`"
 
+<<<<<<< HEAD
             gallery_items, md, data, status_msg, show_retake = _format_report_outputs(report)
             return (
                 gallery_items,
@@ -1308,6 +1309,102 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                 gr.update(visible=show_retake),
                 STATE_RESULT,
                 f"**Booth State:** `{STATE_RESULT}`",
+=======
+            data = report.to_display_dict()
+            sc = data["scorecard"]
+            bm = data["ball_metrics"]
+            pm = data["pose_metrics_2d"]
+            timings = data["stage_timings_sec"]
+
+            def _fmt_score(val) -> str:
+                if sc["low_confidence"]:
+                    return "Low confidence"
+                return f"{val} / 100" if val is not None else "N/A"
+
+            if bm["peak_speed_km_h"] is not None:
+                scale_note = f" *({bm['speed_scale_label']})*"
+                low_tag = " **[LOW CONFIDENCE: <5 flight frames]**" if bm["peak_speed_flagged_low_conf"] else ""
+                ball_speed_line = (
+                    f"**{bm['peak_speed_km_h']} km/h** ({bm['peak_speed_m_s']} m/s · {bm['peak_speed_px_s']} px/s)"
+                    f"{scale_note}{low_tag}"
+                )
+            elif bm["peak_speed_px_s"] is not None:
+                ball_speed_line = f"**{bm['peak_speed_px_s']} px/s** *(no metric scale)*"
+            else:
+                ball_speed_line = "Not detected"
+
+            if pm["impact_foot_peak_speed_km_h"] is not None:
+                foot_speed_line = (
+                    f"{pm['impact_foot_peak_speed_km_h']} km/h ({pm['impact_foot_peak_speed_px_s']} px/s)"
+                )
+            elif pm["impact_foot_peak_speed_px_s"] is not None:
+                foot_speed_line = f"{pm['impact_foot_peak_speed_px_s']} px/s"
+            else:
+                foot_speed_line = "N/A"
+
+            if pm["impact_foot_angle_deg"] is not None:
+                foot_angle_line = f"**{pm['impact_foot_angle_deg']} deg** *(0 deg = horizontal, 90 deg = pointing down)*"
+            else:
+                foot_angle_line = "Unavailable at launch frame"
+
+            stage_str = " · ".join(f"{k.replace('_sec', '')}: {v}s" for k, v in timings.items())
+            gd = data.get("goal_detection", {})
+            gd_status = gd.get("status", "NOT_CALIBRATED")
+            if gd_status == "NOT_CALIBRATED":
+                goal_md_block = "**Goal Detection:** *Goalposts not calibrated* (select Goalpost 1 and Goalpost 2 to enable)."
+            else:
+                spot_part = f" — **{gd.get('spot_label')}**" if gd.get("spot_label") else ""
+                lim_list = gd.get("limitations") or []
+                lim_text = f"  \n  *Limitations:* {' '.join(lim_list)}" if lim_list else ""
+                goal_md_block = (
+                    f"**Goal Detection:** **{gd_status}**{spot_part} "
+                    f"(Confidence: `{gd.get('confidence', 'N/A')}`) — {gd.get('reason', '')}{lim_text}"
+                )
+
+            if sc.get("kick_again"):
+                kick_again_reason = sc.get("kick_again_reason") or (
+                    "Result could not be confirmed (ball path unclear). Please kick again."
+                )
+                score_header_block = (
+                    "### Kick again: we couldn't confirm whether that was a goal.\n"
+                    f"*{kick_again_reason}*  \n"
+                )
+            else:
+                miss_penalty_line = ""
+                if (
+                    sc.get("miss_penalty_applied")
+                    and not sc["low_confidence"]
+                    and sc.get("raw_overall_score") is not None
+                ):
+                    miss_penalty_line = (
+                        f"*Missed goal: score reduced (kick quality was {sc['raw_overall_score']} / 100)*  \n"
+                    )
+                score_header_block = (
+                    f"### Prototype Performance Index: **{_fmt_score(sc['overall_prototype_index'])}**\n"
+                    f"{miss_penalty_line}"
+                )
+
+            md = (
+                f"{score_header_block}"
+                f"- **Form:** {_fmt_score(sc['form_score'])}\n"
+                f"- **Technique:** {_fmt_score(sc['technique_score'])}\n"
+                f"- **Power:** {_fmt_score(sc['power_score'])}\n\n"
+                f"{goal_md_block}\n\n"
+                f"**Peak Ball Speed (smoothed launch):** {ball_speed_line}  \n"
+                f"**Impact Foot Angle (at launch):** {foot_angle_line}  \n"
+                f"> *{IMPACT_FOOT_ANGLE_NOTE}*\n\n"
+                f"**Tracking Quality:** Confidence `{bm['tracking_confidence']}` · "
+                f"In-flight frames: `{bm['in_flight_frames']}` · Longest gap: `{bm['longest_flight_gap']}` frames · "
+                f"Camera shake/lighting frames: `{bm['shake_frame_count']}`  \n"
+                f"**Mean Torso Lean (2D kick sub-window):** {pm['mean_torso_inclination_deg']} deg  \n"
+                f"**Impact Knee Min / Max:** {pm['impact_knee_min_deg']} deg / {pm['impact_knee_max_deg']} deg  \n"
+                f"**Plant Knee Mean:** {pm['plant_knee_mean_deg']} deg  \n"
+                f"**Impact-Leg Ankle Peak Speed (smoothed):** {foot_speed_line}  \n"
+                f"**Kick Window Analysed:** frames `{data['kick_window_frames'][0]}`–`{data['kick_window_frames'][1]}` "
+                f"(out of {report.total_video_frames})  \n"
+                f"**Stage Timings:** {stage_str}\n\n"
+                f"*{sc['disclaimer']}*"
+>>>>>>> 326aeaa282e25745b76babccd2c71a05ca2f62a1
             )
 
         def on_next_person(

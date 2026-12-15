@@ -30,7 +30,7 @@ export interface StageMilestone {
 }
 
 export const V2_SCOPE_SUMMARY =
-  'Beta v2 narrows the entire system strictly to football (soccer) penalties on a single STATIONARY live camera with zero file uploads. Clicking the ball once locks a pure OpenCV HSV colour + MOG2 motion tracker (ball_tracker.py) onto that specific ball, removing YOLOv8n ball inference and freeing CPU/RAM on your Intel Core i3-1215U (8 GB RAM). Goal/target detection is intentionally deferred to a later phase.';
+  'The active exhibition booth is penalty_booth.py (single-file OpenCV + NumPy on a stationary side camera, CPU-only Windows 11, Intel i3-1215U, 8 GB RAM). Operators click two points for the goal — left post, then right post (at the same height) — with --goal-width as the real distance in metres between posts. Visitor outcomes are strictly GOAL, WIDE, and MISS (no OVER), showing Result / Power / Placement sub-scores, speed-band words (Gentle / Solid / Powerful / Rocket), Left corner / Centre / Right corner placement, outcome-based rank titles, coaching tips, and optional daily rank.';
 
 export const CV_RECOMMENDATIONS: CvRecommendation[] = [
   {
@@ -82,6 +82,16 @@ export const CV_RECOMMENDATIONS: CvRecommendation[] = [
 
 export const AUDIT_FINDINGS: AuditFinding[] = [
   {
+    id: 'PB-01',
+    title: 'Two-Post Goal Model & Visitor Result Breakdown (Active Booth)',
+    area: 'penalty_booth.py · boothAnalysis.ts · AnalyserWorkspace.tsx',
+    severity: 'Implemented',
+    finding:
+      'Operators set the goal inside a tent by clicking left post then right post (at the same height), needing strictly GOAL / WIDE / MISS outcomes, sub-scores, speed words, outcome titles, and coaching tips.',
+    remediation:
+      'Added FORCE_TWO_POST_MODE = True, Left corner / Centre / Right corner placement thresholds in CONFIG, Result/Power/Placement score breakdown, speed bands (Gentle/Solid/Powerful/Rocket), WIDE->SO CLOSE & MISS->TRY AGAIN titles, 5-case coaching tip line, and optional SHOW_RANK_TODAY (#N of M today on GOAL only).',
+  },
+  {
     id: 'V2-01',
     title: 'Click-to-Select Ball Replaces Heavy YOLOv8n Ball Pass',
     area: 'ball_tracker.py · video_processor.py',
@@ -123,13 +133,23 @@ export const AUDIT_FINDINGS: AuditFinding[] = [
   },
   {
     id: 'V2-05',
-    title: 'Whole-Clip vs. Contact-Window Pose Scoring',
-    area: 'pose_analyser.py · scoring.py',
-    severity: 'Next Step',
+    title: 'Session-Level vs Individual-Level Calibration Split',
+    area: 'session_state.py · app.py · pose_analyser.py',
+    severity: 'Implemented',
     finding:
-      'Scoring currently aggregates pose angles across the full recorded clip, including pre-run-up standing frames before the kick.',
+      'Operators needed booth-fixed geometry (Reference Object, Known Length, Post 1 & Post 2 lengths) to stay locked across visitors while quickly selecting each new kicker and ball spot.',
     remediation:
-      'Recommended next focused task: restrict Form & Technique scoring to a ~0.5 s window around the ball-departure/contact frame detected by ClickedBallTracker.',
+      'Start Session validates and locks all session-level parameters; Next Person resets only PersonSeed (used by YOLOv8n-Pose to lock onto the kicker) and BallSeed without touching session scale or goalpost lengths.',
+  },
+  {
+    id: 'V2-06',
+    title: '2-Goalpost Perspective Homography & Goal Crossing',
+    area: 'goal_detector.py · test_goal_detection.py',
+    severity: 'Implemented',
+    finding:
+      'A single tilted side camera introduces perspective skew between near and far goalposts, causing naive 2D box overlap to misclassify shots over the bar or wide in front.',
+    remediation:
+      'A 3x3 planar homography maps Post 1 & Post 2 to canonical (u, v) coordinates, combining directed ground-line crossing, interior depth, net deceleration, and apparent ball-size cues (returning GOAL, NO_GOAL, or UNCERTAIN).',
   },
 ];
 
@@ -165,6 +185,12 @@ export const UNRESOLVED_DECISIONS: UnresolvedDecision[] = [
 
 export const STAGE_ROADMAP: StageMilestone[] = [
   {
+    stage: 'Active Booth',
+    title: 'Two-Post Penalty Booth & Result Breakdown',
+    moduleFile: 'penalty_booth.py',
+    verificationGate: 'python penalty_booth.py --selftest passes 19/19 checks (two-post crossing, unchanged 47/73/87/40/19 scores, sub-scores, speed words, outcome titles, 5 tips, daily rank).',
+  },
+  {
     stage: 'Stage 1',
     title: 'Stationary Live Camera & Recording',
     moduleFile: 'camera_capture.py',
@@ -190,9 +216,15 @@ export const STAGE_ROADMAP: StageMilestone[] = [
   },
   {
     stage: 'Stage 5',
-    title: 'Optional Known-Length Calibration',
-    moduleFile: 'calibration.py',
-    verificationGate: 'Uncalibrated mode shows px/s only; calibrated mode computes exact m/s and km/h.',
+    title: 'Session Scale & 2-Goalpost Calibration',
+    moduleFile: 'session_state.py',
+    verificationGate: 'Start Session locks Reference Object, Known Length, Post 1 & Post 2 lengths; Next Person resets only Person & Ball.',
+  },
+  {
+    stage: 'Stage 5B',
+    title: 'Perspective Goal Crossing Detection',
+    moduleFile: 'goal_detector.py',
+    verificationGate: 'test_goal_detection.py validates homography, ground/airborne goals, crossbar/wide rejections, and UNCERTAIN verdicts.',
   },
   {
     stage: 'Stage 6',
@@ -204,7 +236,7 @@ export const STAGE_ROADMAP: StageMilestone[] = [
     stage: 'Stage 7',
     title: 'Live-Only Gradio Booth Interface',
     moduleFile: 'app.py',
-    verificationGate: 'Pick ball -> Start/Stop Record -> Analyse -> Reset for next visitor (ball & calibration retained).',
+    verificationGate: 'Start Session -> Select Person & Ball -> Start/Stop Record -> Analyse -> Next Person (retains session calibration).',
   },
   {
     stage: 'Stage 8',

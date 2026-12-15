@@ -18,6 +18,7 @@ import appPy from '../../python_prototype/app.py?raw';
 import benchmarkOpenvinoPy from '../../python_prototype/benchmark_openvino.py?raw';
 import testBallTrackerPy from '../../python_prototype/test_ball_tracker.py?raw';
 import testGoalDetectionPy from '../../python_prototype/test_goal_detection.py?raw';
+import testMissPenaltyPy from '../../python_prototype/test_miss_penalty.py?raw';
 import testPipelinePy from '../../python_prototype/test_pipeline.py?raw';
 import testSessionStatePy from '../../python_prototype/test_session_state.py?raw';
 import readmeSetupMd from '../../python_prototype/README_WINDOWS_SETUP.md?raw';
@@ -26,21 +27,28 @@ export const PYTHON_PROJECT_FILES: PythonFileItem[] = [
   {
     filename: 'penalty_booth.py',
     stage: 'Single-File · Side Camera',
-    summary: 'Standalone OpenCV + NumPy side-camera penalty booth: 2-click goal segment (A-B), click/box ball tracker (CSRT/CamShift), cross-product crossing, 0-100 scoring, 6s hype overlay, CSV + snapshots, debug toggle (d), and --selftest.',
+    summary: 'Standalone OpenCV + NumPy side-camera penalty booth: 2-post goal line (left/right post), click/box ball tracker, cross-product crossing (GOAL/WIDE/MISS), 0-100 score with Result/Power/Placement breakdown, speed bands, coaching tips, optional daily rank, CSV + snapshots, and --selftest.',
     language: 'python',
     content: penaltyBoothPy,
   },
   {
     filename: 'app.py',
     stage: 'Stage 7 · UI',
-    summary: 'Live-only Gradio operator interface with startup preflight, camera scanner, click-to-select ball, 2-goalpost calibration (Goalpost 1 & Goalpost 2, optional goal height), Impact Foot Angle, and 3 key snapshots.',
+    summary: 'Live-only Gradio booth UI with Session Setup (Reference Object, Known Length, Post 1 & Post 2 lengths locked via Start Session), Per-Person calibration, Kick-again / Miss-penalty scorecard headers, Impact Foot Angle, and 3 key snapshots.',
     language: 'python',
     content: appPy,
   },
   {
+    filename: 'session_state.py',
+    stage: 'Session Management',
+    summary: 'Session-level vs individual-level calibration state helpers (locks Reference Object, Known Length, Post 1 & Post 2 lengths across the session; resets only Person and Ball centre for Next Person).',
+    language: 'python',
+    content: sessionStatePy,
+  },
+  {
     filename: 'goal_detector.py',
     stage: 'Stage 5B · Goal Detection',
-    summary: 'Perspective-aware 2-goalpost calibration (3x3 homography), directed ground-line crossing, interior depth & net-capture checks, apparent ball-radius depth validation, and GOAL / NO_GOAL / UNCERTAIN verdicts.',
+    summary: 'Perspective-aware 2-goalpost calibration (3x3 homography + Post 1 & Post 2 physical lengths), directed ground-line crossing, interior depth & net-capture checks, apparent ball-radius depth validation, and GOAL / NO_GOAL / UNCERTAIN verdicts.',
     language: 'python',
     content: goalDetectorPy,
   },
@@ -68,14 +76,14 @@ export const PYTHON_PROJECT_FILES: PythonFileItem[] = [
   {
     filename: 'video_processor.py',
     stage: 'Stage 4 & 7',
-    summary: 'Kick-window CPU pipeline: Pass 1 ball tracker -> Pass 2 YOLOv8n-Pose (imgsz=480, launch window only) -> perspective goal crossing evaluation -> up to 3 annotated JPEG snapshots with goalpost quad & crossing overlay.',
+    summary: 'Kick-window CPU pipeline: Pass 1 ball tracker -> Pass 2 YOLOv8n-Pose locked to selected PersonSeed -> perspective goal crossing -> Overall-only miss penalty & kick-again flagging -> up to 3 annotated JPEG snapshots.',
     language: 'python',
     content: videoProcessorPy,
   },
   {
     filename: 'pose_analyser.py',
     stage: 'Stage 3 · Pose',
-    summary: 'YOLOv8n-Pose with ball-nearest kicker selection, 3-frame median smoothing, fixed impact leg at launch, Impact Foot Angle (shank proxy), and [-0.3s, +0.1s] biomechanics.',
+    summary: 'YOLOv8n-Pose with PersonSeed-first kicker selection, 3-frame median smoothing, fixed impact leg at launch, Impact Foot Angle (shank proxy), and [-0.3s, +0.1s] biomechanics.',
     language: 'python',
     content: poseAnalyserPy,
   },
@@ -94,25 +102,32 @@ export const PYTHON_PROJECT_FILES: PythonFileItem[] = [
     content: calibrationPy,
   },
   {
-    filename: 'goal_detector.py',
-    stage: 'Goal Detection',
-    summary: 'Perspective-aware 4-point goalpost calibration, planar homography, and multi-cue goal crossing detection.',
-    language: 'python',
-    content: goalDetectorPy,
-  },
-  {
     filename: 'scoring.py',
     stage: 'Stage 6 · Score',
-    summary: 'Provisional Prototype Performance Index with metric-only Power scoring, optional Impact Foot Angle hook, and low-confidence flagging.',
+    summary: 'Provisional Prototype Performance Index with metric-only Power scoring, is_result_unconfirmed() kick-again flagging (UNCERTAIN, LOW NO_GOAL, 0 in-flight frames), and half-up Overall-only miss penalties.',
     language: 'python',
     content: scoringPy,
   },
   {
     filename: 'config.py',
     stage: 'Shared Config',
-    summary: 'Centralised live camera settings, kick-window bounds, imgsz=480 default, snapshot flag, and provisional targets.',
+    summary: 'Centralised live camera settings, kick-window bounds, imgsz=480 default, provisional targets, and tunable HIGH/MEDIUM/LOW miss-penalty factors and caps.',
     language: 'python',
     content: configPy,
+  },
+  {
+    filename: 'test_miss_penalty.py',
+    stage: 'Verification',
+    summary: 'Unit tests for kick-again handling (UNCERTAIN, LOW NO_GOAL, 0 in-flight frames), HIGH/MEDIUM miss penalties, half-up rounding, and untouched Form/Technique/Power.',
+    language: 'python',
+    content: testMissPenaltyPy,
+  },
+  {
+    filename: 'test_session_state.py',
+    stage: 'Verification',
+    summary: 'Unit tests verifying session-level calibration retention and individual-level reset (Person and Ball centre).',
+    language: 'python',
+    content: testSessionStatePy,
   },
   {
     filename: 'test_goal_detection.py',
@@ -129,32 +144,11 @@ export const PYTHON_PROJECT_FILES: PythonFileItem[] = [
     content: testBallTrackerPy,
   },
   {
-    filename: 'test_goal_detection.py',
-    stage: 'Verification',
-    summary: 'Validation tests for manual goalpost calibration, perspective homography, 2D overlap rejection, and goal crossing.',
-    language: 'python',
-    content: testGoalDetectionPy,
-  },
-  {
-    filename: 'session_state.py',
-    stage: 'Session Management',
-    summary: 'Session-level vs individual-level calibration state helpers (retains reference object, known length, and Post 1/2 lengths; resets only Person and Ball centre).',
-    language: 'python',
-    content: sessionStatePy,
-  },
-  {
     filename: 'test_pipeline.py',
     stage: 'Verification',
     summary: 'Unit tests for kick window, polynomial smoothing, kicker selection, 3-frame median smoothing, fixed impact leg, Impact Foot Angle, ball-size fallback, and snapshot cleanup.',
     language: 'python',
     content: testPipelinePy,
-  },
-  {
-    filename: 'test_session_state.py',
-    stage: 'Verification',
-    summary: 'Unit tests verifying session-level calibration retention and individual-level reset (Person and Ball centre).',
-    language: 'python',
-    content: testSessionStatePy,
   },
   {
     filename: 'benchmark_openvino.py',

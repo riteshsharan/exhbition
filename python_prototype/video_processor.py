@@ -44,7 +44,7 @@ from pose_analyser import (
     PoseFrameMetrics,
     summarise_pose_sequence,
 )
-from scoring import PerformanceScorecard, compute_performance_scorecard
+from scoring import PerformanceScorecard, apply_miss_penalty, compute_performance_scorecard
 from session_state import PersonSeed
 from validity_gates import ValidityGateResult, append_fault_log, evaluate_validity_gates
 
@@ -84,12 +84,23 @@ class PenaltyAnalysisReport:
         foot_km_h = cal.px_per_sec_to_km_per_h(foot_px_s) if cal else None
 
         low_conf = self.scorecard.low_confidence
+        kick_again = self.scorecard.kick_again
 
         return {
             "scorecard": {
                 "overall_prototype_index": (
-                    "low confidence" if low_conf else self.scorecard.overall_score
+                    "kick again"
+                    if kick_again
+                    else "low confidence"
+                    if low_conf
+                    else self.scorecard.overall_score
                 ),
+                "raw_overall_score": (
+                    "low confidence" if low_conf else self.scorecard.raw_overall_score
+                ),
+                "miss_penalty_applied": self.scorecard.miss_penalty_applied,
+                "kick_again": kick_again,
+                "kick_again_reason": self.scorecard.kick_again_reason,
                 "form_score": "low confidence" if low_conf else self.scorecard.form_score,
                 "technique_score": "low confidence" if low_conf else self.scorecard.technique_score,
                 "power_score": "low confidence" if low_conf else self.scorecard.power_score,
@@ -734,6 +745,7 @@ def analyse_penalty_video(
         ball_seed_frame_size=ball_seed.frame_size,
         ball_diameter_m=config.ball_diameter_m,
     )
+<<<<<<< HEAD
     # Post-kick camera-shift check (goal line remains frozen during kick)
     post_kick_shift: Optional[ShiftCheckResult] = None
     if shift_reference is not None and last_frame_bgr is not None:
@@ -758,6 +770,9 @@ def analyse_penalty_video(
     if not validity_gate.passed and log_faults:
         append_fault_log(out_dir, validity_gate, video_path=video_path)
 
+=======
+    scorecard = apply_miss_penalty(scorecard, goal_detection, config)
+>>>>>>> 326aeaa282e25745b76babccd2c71a05ca2f62a1
     stage_timings["scoring_sec"] = round(time.perf_counter() - t_score_start, 2)
 
     # ------------------------------------------------------------------

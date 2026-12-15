@@ -1,4 +1,4 @@
-﻿export interface Point2D {
+export interface Point2D {
   x: number;
   y: number;
 }
@@ -177,11 +177,45 @@ export interface PerformanceScorecard {
   techniqueScore: number | null;
   powerScore: number | null;
   overallScore: number | null;
+  rawOverallScore?: number | null;
+  missPenaltyApplied?: boolean;
+  kickAgain?: boolean;
+  kickAgainReason?: string | null;
   ballPowerSubindex: number | null;
   footPowerSubindex: number | null;
   powerUsedCalibratedKmh: boolean;
   notes: string[];
   disclaimer: string;
+}
+
+export interface TwoPostGoalLine {
+  leftPostNorm: Point2D;
+  rightPostNorm: Point2D;
+  goalWidthM: number;
+  refFrameSize: [number, number];
+}
+
+export type BoothVerdict = 'GOAL' | 'WIDE' | 'MISS';
+
+export interface BoothScoreBreakdown {
+  score: number;
+  outcome: number;
+  power: number;
+  accuracy: number;
+}
+
+export interface BoothResultAnalysis {
+  verdict: BoothVerdict;
+  detailLabel: string;
+  tAlongLine: number | null;
+  crossingXY: Point2D | null;
+  crossingFrame: number | null;
+  speedKmh: number;
+  speedWord: string;
+  breakdown: BoothScoreBreakdown;
+  rankTitle: string;
+  tipLine: string;
+  rankTodayText: string | null;
 }
 
 export interface AnalysisReport {
@@ -195,6 +229,7 @@ export interface AnalysisReport {
   poseSummary: PoseSummary;
   scorecard: PerformanceScorecard;
   goalDetection: GoalDetectionResult;
+  boothResult?: BoothResultAnalysis | null;
 }
 
 export interface PythonFileItem {

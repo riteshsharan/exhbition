@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Perspective-aware 4-point manual goalpost calibration and single-camera goal detection.
  *
  * Pure-TypeScript port of `python_prototype/goal_detector.py` so the live browser
@@ -307,6 +307,26 @@ function buildUvToPxHomography(
     { x: 1, y: 0 },
   ];
   return solveHomography(unitSrc, quad);
+}
+
+export function pxToGoalUv(
+  cal: GoalCalibrationData,
+  pt: Point2D,
+  frameW?: number,
+  frameH?: number
+): Point2D | null {
+  const hMat = buildHomographyToUv(cal, frameW, frameH);
+  return hMat ? applyHomography(hMat, pt) : null;
+}
+
+export function goalUvToPx(
+  cal: GoalCalibrationData,
+  uv: Point2D,
+  frameW?: number,
+  frameH?: number
+): Point2D | null {
+  const hInv = buildUvToPxHomography(cal, frameW, frameH);
+  return hInv ? applyHomography(hInv, uv) : null;
 }
 
 export function getGoalGeometrySummary(

@@ -1,4 +1,4 @@
-﻿import { FilesetResolver, PoseLandmarker } from '@mediapipe/tasks-vision';
+import { FilesetResolver, PoseLandmarker } from '@mediapipe/tasks-vision';
 import type {
   AnalysisReport,
   BallDetection,
@@ -11,14 +11,18 @@ import type {
   Point2D,
   PoseFrameData,
   SkeletonJoints,
+  TwoPostGoalLine,
 } from '../types/analysis';
 import { BrowserClickedBallTracker } from './ballTracker';
+import { evaluateTwoPostKick, getGoalLinePointsPx } from './boothAnalysis';
 import { detectGoalCrossing } from './goalDetector';
 import {
+  applyMissPenalty,
   calculateSideKneeAngle,
   calculateTorsoInclinationDeg,
   computeBallKinematics,
   computePerformanceScorecard,
+  pxPerSecToKmPerH,
   summarisePoseSequence,
 } from './kinematics';
 
@@ -99,6 +103,8 @@ export interface RunAnalysisOptions {
   personSeed?: PersonSeed | null;
   calibration: CalibrationData | null;
   goalCalibration?: GoalCalibrationData | null;
+  twoPostGoalLine?: TwoPostGoalLine | null;
+  todayScores?: readonly number[];
   sampleFps?: number;
   keypointConfThreshold?: number;
   onProgress?: (progress: { current: number; total: number; message: string }) => void;
@@ -160,6 +166,8 @@ export async function runBrowserPenaltyAnalysis(
     personSeed = null,
     calibration,
     goalCalibration = null,
+    twoPostGoalLine = null,
+    todayScores = [],
     sampleFps = 15,
     keypointConfThreshold = 0.5,
     onProgress,
@@ -297,7 +305,28 @@ export async function runBrowserPenaltyAnalysis(
 
   const ballSummary = computeBallKinematics(rawBalls, width, height, frames.length);
   const poseSummary = summarisePoseSequence(rawPoses, frames.length, keypointConfThreshold);
-  const scorecard = computePerformanceScorecard(poseSummary, ballSummary, calibration);
+  const effectiveCalibration: CalibrationData | null =
+    calibration ??
+    (twoPostGoalLine
+      ? (() => {
+          const { leftPost, rightPost, lengthPx, pixelToMetreRatio } =
+            getGoalLinePointsPx(twoPostGoalLine, width, height);
+          return {
+            pointA: leftPost,
+            pointB: rightPost,
+            knownLengthM: twoPostGoalLine.goalWidthM,
+            referenceLabel: 'Goal width (left to right post)',
+            referenceLengthPx: lengthPx,
+            pixelToMetreRatio,
+          };
+        })()
+      : null);
+
+  const rawScorecard = computePerformanceScorecard(
+    poseSummary,
+    ballSummary,
+    effectiveCalibration
+  );
   const goalDetection = detectGoalCrossing({
     detections: rawBalls,
     goalCal: goalCalibration,
@@ -307,6 +336,23 @@ export async function runBrowserPenaltyAnalysis(
     ballSeedRadiusPx: ballSeed.radiusPx,
     ballSeedFrameSize: [ballSeed.frameWidth, ballSeed.frameHeight],
   });
+  const scorecard = applyMissPenalty(rawScorecard, goalDetection);
+
+  const peakKmh =
+    pxPerSecToKmPerH(ballSummary.peakSpeedPxS, effectiveCalibration) ?? 0;
+
+  const boothResult = twoPostGoalLine
+    ? evaluateTwoPostKick({
+        detections: rawBalls,
+        goalLine: twoPostGoalLine,
+        frameWidth: width,
+        frameHeight: height,
+        ballSeedXY: ballSeed.point,
+        ballSeedFrameSize: [ballSeed.frameWidth, ballSeed.frameHeight],
+        peakSpeedKmh: peakKmh,
+        todayScores,
+      })
+    : null;
 
   return {
     width,
@@ -319,5 +365,6 @@ export async function runBrowserPenaltyAnalysis(
     poseSummary,
     scorecard,
     goalDetection,
+    boothResult,
   };
 }

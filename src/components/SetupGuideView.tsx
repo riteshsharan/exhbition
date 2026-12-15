@@ -61,10 +61,10 @@ export const SetupGuideView: React.FC = () => {
       <section className="bg-white border border-slate-200 rounded-lg p-6 flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-lg font-semibold text-slate-900">
-            Windows 11 Booth Setup (Beta v2 — Live Stationary Camera)
+            Windows 11 Penalty Booth Setup (`penalty_booth.py`)
           </h2>
           <p className="text-xs text-slate-600 mt-1">
-            Intel Core i3-1215U (6C/8T) · 8 GB RAM · CPU-only · Pure OpenCV click-to-select ball tracker + YOLOv8n-Pose.
+            Intel Core i3-1215U · 8 GB RAM · CPU-only · Single-file OpenCV + NumPy · Two-post goal line (left post, then right post).
           </p>
         </div>
         <button
@@ -73,33 +73,107 @@ export const SetupGuideView: React.FC = () => {
           className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-emerald-600 rounded-md hover:bg-emerald-700 transition-colors whitespace-nowrap shrink-0"
         >
           <Download className="w-3.5 h-3.5" />
-          Download Python v2 (.zip)
+          Download Python Booth (.zip)
         </button>
       </section>
 
       <section className="space-y-4">
         <h3 className="text-base font-semibold text-slate-900">
-          01. Python Environment &amp; Single-Model Setup
+          01. Install &amp; Run Self-Tests
         </h3>
         <CommandBlock
-          title="Step 1 — Create virtual environment and install CPU-only PyTorch"
-          command={`python -m venv .venv\n.\\.venv\\Scripts\\Activate.ps1\npython -m pip install --upgrade pip\npip install torch torchvision --index-url https://download.pytorch.org/whl/cpu\npip install -r requirements.txt`}
-          note="CPU-only PyTorch avoids ~2.5 GB of unused CUDA packages on your 8 GB RAM Windows 11 laptop."
+          title="Step 1 — Create virtual environment and install OpenCV + NumPy"
+          command={`python -m venv .venv\n.\\.venv\\Scripts\\Activate.ps1\npip install opencv-contrib-python numpy`}
+          note="Only OpenCV and NumPy are needed for penalty_booth.py (no GPU or PyTorch required)."
         />
         <CommandBlock
-          title="Step 2 — Pre-download YOLOv8n-Pose for 100% offline exhibition use"
-          command={`python -c "from ultralytics import YOLO; YOLO('yolov8n-pose.pt'); print('Pose model cached locally')"`}
-          note="Ball tracking runs in pure OpenCV (ball_tracker.py), so yolov8n.pt is no longer required."
+          title="Step 2 — Run built-in self-tests (19/19 checks)"
+          command={`python penalty_booth.py --selftest`}
+          note="Verifies two-post crossing (no OVER), unchanged reference scores (47, 73, 87, 40, 19), Result/Power/Placement breakdown, speed bands, outcome titles, all 5 coaching tips, and daily rank."
+        />
+        <CommandBlock
+          title="Step 3 — Launch the live penalty booth"
+          command={`python penalty_booth.py --camera 0 --goal-width 2.0`}
+          note="--goal-width is the real distance in metres between the two posts (left post to right post). Use --list-cameras to inspect available indices."
         />
       </section>
 
       <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200">
           <h3 className="text-base font-semibold text-slate-900">
-            02. Stationary Live Camera Connection Options
+            02. Operator Workflow &amp; Keyboard Controls
           </h3>
           <p className="text-xs text-slate-500 mt-1">
-            Keep the camera firmly mounted on a tripod so MOG2 background subtraction isolates only moving objects. If the camera cannot connect, the app prints &quot;Camera failed to open&quot;.
+            Keep one stationary camera at the side of the goal. Set the goal once by clicking left post, then right post (at the same height).
+          </p>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                <th className="py-3 px-6 font-semibold w-44">Step / Key</th>
+                <th className="py-3 px-4 font-semibold">Action</th>
+                <th className="py-3 px-6 font-semibold">Booth Behaviour</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200">
+              <tr className="align-top">
+                <td className="py-3.5 px-6 font-mono font-semibold text-slate-900">
+                  2 Goal Clicks
+                </td>
+                <td className="py-3.5 px-4 text-slate-800">
+                  Click left post, then right post (at the same height)
+                </td>
+                <td className="py-3.5 px-6 text-slate-600">
+                  Locks two-post horizontal mode (`FORCE_TWO_POST_MODE = True`). Placement labels are strictly Left corner, Centre, or Right corner.
+                </td>
+              </tr>
+              <tr className="align-top">
+                <td className="py-3.5 px-6 font-mono font-semibold text-slate-900">
+                  Click / Drag Ball
+                </td>
+                <td className="py-3.5 px-4 text-slate-800">
+                  Click once on the ball or drag a tight box around it
+                </td>
+                <td className="py-3.5 px-6 text-slate-600">
+                  Learns the ball colour model and tracks only that ball at downscaled resolution with flight-path recovery.
+                </td>
+              </tr>
+              <tr className="align-top">
+                <td className="py-3.5 px-6 font-mono font-semibold text-slate-900">
+                  SPACE
+                </td>
+                <td className="py-3.5 px-4 text-slate-800">
+                  Arm for kick
+                </td>
+                <td className="py-3.5 px-6 text-slate-600">
+                  Waits for the ball to settle and launches tracking on kick impact, latching the first GOAL, WIDE, or MISS verdict.
+                </td>
+              </tr>
+              <tr className="align-top">
+                <td className="py-3.5 px-6 font-mono font-semibold text-slate-900">
+                  N · B · G · D · Q
+                </td>
+                <td className="py-3.5 px-4 text-slate-800">
+                  Next visitor · Redo ball · Redo goal · Debug overlay · Quit
+                </td>
+                <td className="py-3.5 px-6 text-slate-600">
+                  Saves every attempt to `results.csv` (`time, result, speed_kmh, score`) and optional daily rank (`SHOW_RANK_TODAY = False` by default in `CONFIG`).
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-200">
+          <h3 className="text-base font-semibold text-slate-900">
+            03. Stationary Live Camera Connection Options
+          </h3>
+          <p className="text-xs text-slate-500 mt-1">
+            If the camera cannot connect, the booth displays &quot;Camera failed to open&quot; cleanly instead of crashing.
           </p>
         </div>
 
@@ -108,7 +182,7 @@ export const SetupGuideView: React.FC = () => {
             <thead>
               <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
                 <th className="py-3 px-6 font-semibold">Live Connection</th>
-                <th className="py-3 px-4 font-semibold">Camera Source Field</th>
+                <th className="py-3 px-4 font-semibold">--camera Value</th>
                 <th className="py-3 px-4 font-semibold">Advantages</th>
                 <th className="py-3 px-6 font-semibold">Notes</th>
               </tr>
@@ -121,14 +195,12 @@ export const SetupGuideView: React.FC = () => {
                     Recommended for crowded exhibition
                   </div>
                 </td>
-                <td className="py-4 px-4 font-mono text-slate-800">
-                  1 (or 0)
-                </td>
+                <td className="py-4 px-4 font-mono text-slate-800">1 (or 0)</td>
                 <td className="py-4 px-4 text-slate-700 leading-relaxed">
-                  Zero Wi-Fi drop-outs; low latency; opens cleanly through DirectShow on Windows 11.
+                  Zero Wi-Fi drop-outs; steady frame timing; opens cleanly via DirectShow on Windows 11.
                 </td>
                 <td className="py-4 px-6 text-slate-600 leading-relaxed">
-                  Requires USB cable from smartphone tripod to laptop.
+                  Use a USB cable from smartphone tripod to laptop and keep the screen awake.
                 </td>
               </tr>
               <tr className="align-top">
@@ -139,35 +211,15 @@ export const SetupGuideView: React.FC = () => {
                   http://192.168.x.x:8080/video
                 </td>
                 <td className="py-4 px-4 text-slate-700 leading-relaxed">
-                  Wireless placement anywhere along the penalty area.
+                  Flexible wireless camera placement at the side of the tent.
                 </td>
                 <td className="py-4 px-6 text-slate-600 leading-relaxed">
-                  Use a dedicated mobile hotspot instead of shared school Wi-Fi to keep frame intervals steady.
+                  Use a dedicated mobile hotspot instead of shared hall Wi-Fi.
                 </td>
               </tr>
             </tbody>
           </table>
         </div>
-      </section>
-
-      <section className="space-y-4">
-        <h3 className="text-base font-semibold text-slate-900">
-          03. Tests, Launch &amp; OpenVINO Benchmark
-        </h3>
-        <CommandBlock
-          title="Run unit tests for both the click ball tracker and kinematics pipeline"
-          command={`python -m unittest test_pipeline.py test_ball_tracker.py -v`}
-        />
-        <CommandBlock
-          title="Launch the live Gradio exhibition booth app"
-          command={`python app.py`}
-          note="Opens at http://127.0.0.1:7860. Workflow: Test Camera & Grab Frame -> Click the ball -> Start Recording (~1 s before kick) -> Stop Recording -> Analyse Penalty Kick -> Reset for Next Visitor."
-        />
-        <CommandBlock
-          title="Benchmark ball_tracker.py + YOLOv8n-Pose (PyTorch CPU vs OpenVINO)"
-          command={`pip install openvino\npython benchmark_openvino.py --video session_outputs/your_recorded_clip.mp4 --frames 45 --export-openvino`}
-          note="Measures real ms/frame, FPS, and process RAM (RSS MB) on your i3-1215U."
-        />
       </section>
     </div>
   );

@@ -10,7 +10,8 @@ type ActiveTab = 'analyser' | 'audit' | 'code' | 'setup';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('analyser');
-  const [selectedPythonFile, setSelectedPythonFile] = useState<string>('app.py');
+  const [selectedPythonFile, setSelectedPythonFile] =
+    useState<string>('penalty_booth.py');
 
   const handleOpenPythonFile = (filename: string) => {
     setSelectedPythonFile(filename);
@@ -70,7 +71,7 @@ export default function App() {
               className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
             >
               <Download className="w-3.5 h-3.5" />
-              Download Python Beta
+              Download Python Booth
             </button>
           </div>
         </div>
@@ -82,18 +83,18 @@ export default function App() {
         <div className="flex flex-wrap items-baseline justify-between gap-3 mb-6 pb-4 border-b border-slate-200">
           <div>
             <h1 className="text-xl font-semibold tracking-tight text-slate-900">
-              {activeTab === 'analyser' && 'Single-Attempt Penalty Kick Analyser'}
+              {activeTab === 'analyser' && 'Live Two-Post Penalty Kick Booth'}
               {activeTab === 'audit' && 'Code Audit, Architecture & Phased Plan'}
-              {activeTab === 'code' && 'Complete Python Beta Prototype'}
-              {activeTab === 'setup' && 'Windows 11 & Smartphone Camera Setup'}
+              {activeTab === 'code' && 'Python Booth & Prototype Source Files'}
+              {activeTab === 'setup' && 'Windows 11 & Stationary Camera Setup'}
             </h1>
             <p className="text-xs text-slate-500 mt-1">
-              Football penalties only · Single stationary camera · Live recording · Click-to-select ball &amp; 2-goalpost calibration
+              Football penalties only · Two-post goal line (left post, then right post) · GOAL / WIDE / MISS · Result, Power &amp; Placement breakdown
             </p>
           </div>
 
           <div className="text-xs text-slate-500 font-mono">
-            Beta v2: OpenCV Ball Tracker + Goal Homography + YOLOv8n-Pose · Intel i3-1215U CPU
+            penalty_booth.py · Two-Post Goal Line · Speed Bands · Coaching Tips · Intel i3-1215U CPU
           </div>
         </div>
 
