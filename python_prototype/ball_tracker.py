@@ -180,6 +180,10 @@ class _Cand:
 
 
 class ClickedBallTracker:
+    # WARNING (Exhibition Setup): If the goalposts/cones are the same colour as the
+    # football (e.g. orange cones + orange ball), the HSV backprojection can match
+    # the cones when the ball passes near the goal line. Use contrasting cone/ball
+    # colours where possible; ROI + motion + size gating below mitigates this risk.
     def __init__(
         self,
         seed: BallSeed,
@@ -189,6 +193,12 @@ class ClickedBallTracker:
         max_lost_frames: int = 12,
         shake_fg_ratio_threshold: float = 0.40,
         min_flight_frames_for_high_conf: int = 5,
+        goal_center_xy: Optional[Tuple[float, float]] = None,
+        roi_spot_radius_mult: float = 4.0,
+        roi_corridor_half_width_px: float = 160.0,
+        min_radius_ratio: float = 0.45,
+        max_radius_ratio: float = 2.20,
+        score_weights: Tuple[float, float, float, float] = (0.35, 0.25, 0.20, 0.20),
     ) -> None:
         scale = frame_width / float(seed.frame_size[0]) if seed.frame_size[0] else 1.0
         self.seed = seed
@@ -199,6 +209,12 @@ class ClickedBallTracker:
         self.max_lost = max_lost_frames
         self.shake_fg_ratio_threshold = float(shake_fg_ratio_threshold)
         self.min_flight_frames_for_high_conf = int(min_flight_frames_for_high_conf)
+        self.goal_center_xy = goal_center_xy
+        self.roi_spot_radius_px = max(30.0, float(roi_spot_radius_mult) * self.r)
+        self.roi_corridor_half_width_px = max(40.0, float(roi_corridor_half_width_px))
+        self.min_radius_ratio = float(min_radius_ratio)
+        self.max_radius_ratio = float(max_radius_ratio)
+        self.score_weights = score_weights
 
         expected = math.pi * self.r * self.r
         self.expected_area = expected
@@ -277,13 +293,62 @@ class ClickedBallTracker:
             x, y, w, h = cv2.boundingRect(c)
             if max(w, h) / float(max(1, min(w, h))) > 4.5:
                 continue
+            # Size check: reject candidates whose apparent radius is far from expected ball radius
+            cand_r = (
+                0.5 * min(w, h)
+                if max(w, h) / float(max(1, min(w, h))) > 1.35
+                else math.sqrt(max(1.0, area) / math.pi)
+            )
+            r_ratio = cand_r / max(1.0, self.r)
+            if r_ratio < self.min_radius_ratio or r_ratio > self.max_radius_ratio:
+                continue
+            cx_c, cy_c = x + w / 2.0, y + h / 2.0
+            if not self._in_search_roi(cx_c, cy_c):
+                continue
             roi_bp = bp[y : y + h, x : x + w]
             roi_m = mask[y : y + h, x : x + w]
             colour = float(cv2.mean(roi_bp, mask=roi_m)[0]) / 255.0
             motion = float(np.count_nonzero(fg[y : y + h, x : x + w])) / float(w * h)
-            out.append(_Cand(x + w / 2.0, y + h / 2.0, (x, y, x + w, y + h), area, colour, motion))
+            out.append(_Cand(cx_c, cy_c, (x, y, x + w, y + h), area, colour, motion))
         out.sort(key=lambda k: abs(math.log(max(k.area, 1.0) / self.expected_area)))
         return out[:40], is_shake
+
+    @staticmethod
+    def _point_to_segment_dist(
+        px: float, py: float, ax: float, ay: float, bx: float, by: float
+    ) -> float:
+        vx, vy = bx - ax, by - ay
+        denom = vx * vx + vy * vy
+        if denom <= 1e-6:
+            return math.hypot(px - ax, py - ay)
+        t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / denom))
+        return math.hypot(px - (ax + t * vx), py - (ay + t * vy))
+
+    def _in_search_roi(self, cx: float, cy: float) -> bool:
+        """Restrict ball search to spot ROI before kick, then flight corridor toward goal."""
+        if self.state in ("seeking", "stationary"):
+            ref_x, ref_y = self.seed_xy if self.state == "seeking" else self.lock_pos
+            return math.hypot(cx - ref_x, cy - ref_y) <= self.roi_spot_radius_px
+
+        # Flying state: corridor along predicted flight path (and toward goal if calibrated)
+        lx0, ly0 = self.lock_pos
+        if self.goal_center_xy is not None:
+            gx, gy = self.goal_center_xy
+            # Extend corridor slightly past goal center for net depth
+            end_x = lx0 + 1.20 * (gx - lx0)
+            end_y = ly0 + 1.20 * (gy - ly0)
+            if self._point_to_segment_dist(cx, cy, lx0, ly0, end_x, end_y) <= self.roi_corridor_half_width_px:
+                return True
+        if self._fly_last is not None:
+            _, lx, ly, vx, vy = self._fly_last
+            spd = math.hypot(vx, vy)
+            if spd > 10.0:
+                ray_len = max(self.roi_corridor_half_width_px * 2.0, spd * 0.5)
+                rx = lx + (vx / spd) * ray_len
+                ry = ly + (vy / spd) * ray_len
+                return self._point_to_segment_dist(cx, cy, lx, ly, rx, ry) <= self.roi_corridor_half_width_px
+        # Early flight before velocity or goal is established: generous radius around spot
+        return math.hypot(cx - lx0, cy - ly0) <= max(self.roi_spot_radius_px * 2.0, self.roi_corridor_half_width_px * 2.0)
 
     @staticmethod
     def _make_det(c: _Cand, frame_index: int, t_sec: float, in_flight: bool = False) -> BallFrameDetection:
@@ -404,7 +469,16 @@ class ClickedBallTracker:
             d = math.hypot(c.cx - ref[0], c.cy - ref[1])
             if d > gate:
                 continue
-            score = 0.5 * c.colour + 0.5 * (1.0 - d / gate)
+            cand_r = math.sqrt(max(1.0, c.area) / math.pi)
+            size_score = math.exp(-abs(math.log(max(cand_r, 1.0) / max(1.0, self.r))))
+            prox_score = 1.0 - (d / gate)
+            w_col, w_mot, w_siz, w_prx = self.score_weights
+            score = (
+                w_col * c.colour
+                + w_mot * min(1.0, c.motion)
+                + w_siz * size_score
+                + w_prx * prox_score
+            )
             if score > best_score:
                 best, best_score = c, score
 
@@ -468,3 +542,37 @@ def filter_foot_overlap_detections(
         if not overlaps_foot:
             filtered.append(det)
     return filtered
+
+
+def check_goalpost_ball_colour_overlap(
+    frame_bgr: np.ndarray,
+    ball_seed: Optional[BallSeed],
+    goal_posts_norm: Optional[Dict[str, List[Tuple[float, float]]]],
+    colour_thresh: int = 35,
+) -> Optional[str]:
+    """Warn if goalpost/cone pixels near the clicked posts share the ball's colour."""
+    if frame_bgr is None or ball_seed is None or not goal_posts_norm:
+        return None
+    fh, fw = frame_bgr.shape[:2]
+    hsv = _to_hsv(frame_bgr)
+    bp = _backproject(hsv, ball_seed.hist)
+    pad = 16
+    overlap_hits = 0
+    for key in ("post1", "post2"):
+        pts = goal_posts_norm.get(key) or []
+        for nx, ny in pts:
+            cx = int(round(nx * fw))
+            cy = int(round(ny * fh))
+            x0, y0 = max(0, cx - pad), max(0, cy - pad)
+            x1, y1 = min(fw, cx + pad), min(fh, cy + pad)
+            if x1 > x0 and y1 > y0:
+                patch = bp[y0:y1, x0:x1]
+                frac = float(np.mean(patch >= colour_thresh))
+                if frac >= 0.15:
+                    overlap_hits += 1
+    if overlap_hits > 0:
+        return (
+            "Warning: Cone/goalpost colour is close to the selected ball colour — "
+            "this increases tracking risk near the goal line. Use a contrasting ball or cone if possible."
+        )
+    return None

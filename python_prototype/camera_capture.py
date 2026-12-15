@@ -13,9 +13,10 @@ Design principles:
   fall back to time.perf_counter(), counting dropped and duplicated frames.
 """
 
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Deque, Dict, List, Optional, Tuple, Union
 import json
 import shutil
 import threading
@@ -362,7 +363,12 @@ class OperatorVideoRecorder:
         with self._lock:
             return None if self._latest_frame_rgb is None else self._latest_frame_rgb.copy()
 
-    def start(self, source: Union[int, str], session_prefix: str = "penalty") -> Dict[str, object]:
+    def start(
+        self,
+        source: Union[int, str],
+        session_prefix: str = "penalty",
+        preroll_frames: Optional[List[Tuple[np.ndarray, float, float]]] = None,
+    ) -> Dict[str, object]:
         if self._is_recording:
             raise RuntimeError("Recording is already active.")
 
@@ -408,7 +414,7 @@ class OperatorVideoRecorder:
         self._is_recording = True
         self._thread = threading.Thread(
             target=self._record_loop,
-            args=(cap, video_path, timestamps_path, reported_fps, settings),
+            args=(cap, video_path, timestamps_path, reported_fps, settings, preroll_frames),
             daemon=True,
         )
         self._thread.start()
@@ -442,6 +448,7 @@ class OperatorVideoRecorder:
         timestamps_path: Path,
         reported_fps: float,
         settings: Dict[str, dict],
+        preroll_frames: Optional[List[Tuple[np.ndarray, float, float]]] = None,
     ) -> None:
         reader = _LatestFrameReader(cap)
         reader.start()
@@ -458,6 +465,23 @@ class OperatorVideoRecorder:
         try:
             fourcc = cv2.VideoWriter_fourcc(*"mp4v")
             writer_fps = reported_fps if 5.0 <= reported_fps <= 120.0 else min(self.target_fps, 60.0)
+
+            # Write any pre-roll frames first so late Start / auto-start still captures the kick
+            if preroll_frames:
+                for p_frame, p_ts, p_pos in preroll_frames:
+                    if p_frame is None or p_frame.size == 0:
+                        continue
+                    if writer is None:
+                        height, width = p_frame.shape[:2]
+                        writer = cv2.VideoWriter(str(video_path), fourcc, writer_fps, (width, height))
+                        if not writer.isOpened():
+                            self._error = f"Failed to initialise VideoWriter at {video_path}"
+                            break
+                    if p_frame.shape[1] == width and p_frame.shape[0] == height:
+                        writer.write(p_frame)
+                        perf_timestamps.append(float(p_ts))
+                        pos_msec_raw.append(float(p_pos))
+                        prev_written_frame = p_frame
 
             while not self._stop_event.is_set():
                 item = reader.get_latest(last_seq_id, timeout_sec=0.05)
@@ -597,6 +621,8 @@ def cleanup_old_sessions(output_dir: Path, keep_last: int = 20) -> int:
     for entry in out.iterdir():
         if not entry.is_file():
             continue
+        if entry.name == "session_calibration.json":
+            continue
         if entry.suffix.lower() not in (".mp4", ".json", ".jpg", ".jpeg"):
             continue
         key = _session_key_for_file(entry)
@@ -619,3 +645,171 @@ def cleanup_old_sessions(output_dir: Path, keep_last: int = 20) -> int:
             except OSError:
                 pass
     return deleted_files
+
+
+class LiveCameraBuffer:
+    """Continuous background camera stream with pre-roll ring buffer and auto-reconnect.
+
+    Used during WAITING / ARMED states to feed live preview, camera-shift checks,
+    auto-start detection, and a 1-2 s pre-roll buffer without holding the GIL.
+    """
+
+    def __init__(
+        self,
+        width: int = 1280,
+        height: int = 720,
+        target_fps: float = 60.0,
+        target_exposure: float = -6.0,
+        preroll_seconds: float = 1.5,
+        stall_timeout_sec: float = 2.0,
+        reconnect_interval_sec: float = 2.0,
+        max_preroll_frames: int = 120,
+    ) -> None:
+        self.width = int(width)
+        self.height = int(height)
+        self.target_fps = float(target_fps)
+        self.target_exposure = float(target_exposure)
+        self.preroll_seconds = float(preroll_seconds)
+        self.stall_timeout_sec = float(stall_timeout_sec)
+        self.reconnect_interval_sec = float(reconnect_interval_sec)
+        self.max_preroll_frames = int(max_preroll_frames)
+
+        maxlen = max(15, min(self.max_preroll_frames, int(round(self.preroll_seconds * min(self.target_fps, 60.0)))))
+        self._preroll: Deque[Tuple[np.ndarray, float, float]] = deque(maxlen=maxlen)
+        self._ts_window: Deque[float] = deque(maxlen=60)
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._source: Optional[Union[int, str]] = None
+        self._latest_bgr: Optional[np.ndarray] = None
+        self._latest_ts: float = 0.0
+        self._alive: bool = False
+        self._reconnecting: bool = False
+        self._reconnected_flag: bool = False
+        self._last_error: Optional[str] = None
+
+    def start(self, source: Union[int, str]) -> None:
+        self.stop()
+        self._source = source
+        self._stop_event.clear()
+        self._reconnected_flag = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+        self._thread = None
+        self._alive = False
+
+    def pause_for_recording(self) -> List[Tuple[np.ndarray, float, float]]:
+        """Return a copy of recent pre-roll frames and stop grabbing so recorder can own the device."""
+        frames = self.get_preroll_frames()
+        self.stop()
+        return frames
+
+    def get_preroll_frames(self) -> List[Tuple[np.ndarray, float, float]]:
+        with self._lock:
+            now = time.perf_counter()
+            cutoff = now - self.preroll_seconds
+            return [(f.copy(), ts, pos) for (f, ts, pos) in self._preroll if ts >= cutoff]
+
+    def get_latest_bgr(self) -> Optional[np.ndarray]:
+        with self._lock:
+            return None if self._latest_bgr is None else self._latest_bgr.copy()
+
+    def consume_reconnected_flag(self) -> bool:
+        with self._lock:
+            flag = self._reconnected_flag
+            self._reconnected_flag = False
+            return flag
+
+    @property
+    def is_alive(self) -> bool:
+        if not self._alive:
+            return False
+        return (time.perf_counter() - self._latest_ts) <= self.stall_timeout_sec
+
+    @property
+    def is_reconnecting(self) -> bool:
+        return self._reconnecting
+
+    @property
+    def live_fps(self) -> float:
+        with self._lock:
+            if len(self._ts_window) < 2:
+                return 0.0
+            span = self._ts_window[-1] - self._ts_window[0]
+            return (len(self._ts_window) - 1) / span if span > 1e-4 else 0.0
+
+    @property
+    def last_error(self) -> Optional[str]:
+        return self._last_error
+
+    def _run(self) -> None:
+        cap: Optional[cv2.VideoCapture] = None
+        consecutive_fails = 0
+        had_connection = False
+        while not self._stop_event.is_set():
+            if cap is None or not cap.isOpened():
+                self._alive = False
+                self._reconnecting = True
+                try:
+                    cap = open_capture(self._source, retries=1, retry_delay_sec=0.1)
+                    if cap.isOpened():
+                        configure_camera(
+                            cap,
+                            width=self.width,
+                            height=self.height,
+                            target_fps=self.target_fps,
+                            target_exposure=self.target_exposure,
+                            lock_controls=True,
+                        )
+                        self._reconnecting = False
+                        self._last_error = None
+                        consecutive_fails = 0
+                        if had_connection:
+                            with self._lock:
+                                self._reconnected_flag = True
+                        had_connection = True
+                    else:
+                        cap.release()
+                        cap = None
+                        self._last_error = "Camera failed to open"
+                        time.sleep(self.reconnect_interval_sec)
+                        continue
+                except Exception as exc:
+                    self._last_error = str(exc)
+                    time.sleep(self.reconnect_interval_sec)
+                    continue
+
+            ok, frame = cap.read()
+            if not ok or frame is None or frame.size == 0:
+                consecutive_fails += 1
+                if consecutive_fails >= 15:
+                    cap.release()
+                    cap = None
+                    self._alive = False
+                    self._last_error = "Camera stream stalled"
+                else:
+                    time.sleep(0.01)
+                continue
+
+            consecutive_fails = 0
+            now = time.perf_counter()
+            try:
+                pos_msec = float(cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0)
+            except Exception:
+                pos_msec = 0.0
+
+            with self._lock:
+                self._latest_bgr = frame
+                self._latest_ts = now
+                self._alive = True
+                self._reconnecting = False
+                self._preroll.append((frame, now, pos_msec))
+                self._ts_window.append(now)
+
+        if cap is not None:
+            cap.release()

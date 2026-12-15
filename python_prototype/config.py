@@ -64,6 +64,91 @@ class AnalyserConfig:
     # Best-effort short exposure value (camera-driver dependent; negative log2 on DirectShow)
     camera_target_exposure: float = -6.0
 
+    # --- Phase 1: Automatic camera-shift detection & goal-line correction ---
+    # Downscaled width for fast CPU-only gradient/phase-correlation shift estimation
+    shift_downscale_width: int = 480
+    # Mask radii (in full-resolution pixels, scaled automatically) around dynamic/post regions
+    shift_ball_mask_radius_px: int = 75
+    shift_kicker_mask_radius_px: int = 120
+    shift_post_mask_half_width_px: int = 35
+    # Minimum fraction of unmasked pixels and minimum gradient energy required for bg correlation
+    shift_min_valid_mask_ratio: float = 0.25
+    shift_min_bg_edge_energy: float = 6.0
+    # Phase correlation peak response threshold (0..1); below this, measurement is unreliable
+    shift_min_phase_response: float = 0.12
+    # Deadband below which tiny sub-pixel jitter is ignored (full-res px)
+    shift_deadband_px: float = 1.5
+    # Small shift threshold (full-res px): silently shift goal-line & scale up to this magnitude
+    shift_small_max_px: float = 12.0
+    # Post-template fallback patch half-size (full-res px) and search padding (full-res px)
+    shift_post_patch_half_px: int = 28
+    shift_post_search_pad_px: int = 40
+    # Minimum normalized template match score (0..1) and max disagreement between post1 & post2
+    shift_post_min_match_score: float = 0.55
+    shift_post_agreement_max_px: float = 6.0
+
+    # --- Phase 2: Validity gates & "Let's try again" ---
+    # Minimum in-flight ball frames and post-launch frames required for a valid kick
+    validity_min_flight_frames: int = 4
+    validity_min_post_launch_frames: int = 4
+    # Maximum rejected jump outliers and longest gap (frames) during flight
+    validity_max_jump_outliers: int = 3
+    validity_max_flight_gap_frames: int = 10
+    # Maximum global shake/lighting-shift frames before flagging camera/lighting fault
+    validity_max_shake_frames: int = 6
+    # Maximum dropped frames or dropped-frame ratio before flagging FPS/capture fault
+    validity_max_dropped_frames: int = 12
+    validity_max_dropped_ratio: float = 0.25
+    # Minimum pose-detected frames in kick window; below this triggers ball-only fallback
+    validity_min_pose_frames: int = 3
+    # Second-kick detection: cooldown after first launch (frames) and re-launch speed ratio
+    validity_second_kick_cooldown_frames: int = 15
+    validity_second_kick_speed_ratio: float = 0.55
+
+    # --- Phase 3: Limited ball search (ROI, size, colour+motion+size) ---
+    # Pre-kick ROI radius around the clicked ball spot (multiple of ball radius r)
+    ball_roi_spot_radius_mult: float = 4.0
+    # In-flight corridor half-width (pixels) along predicted flight path toward goal
+    ball_roi_corridor_half_width_px: float = 160.0
+    # Apparent radius bounds relative to clicked ball radius r (rejects bystanders/noise)
+    ball_min_radius_ratio: float = 0.45
+    ball_max_radius_ratio: float = 2.20
+    # Combined scoring weights in flight: colour + motion + size + proximity
+    # NOTE: If using orange/yellow cones as goalposts with an orange/yellow ball,
+    # cone colour matching ball colour is a tracking risk near the goal line.
+    ball_score_weight_colour: float = 0.35
+    ball_score_weight_motion: float = 0.25
+    ball_score_weight_size: float = 0.20
+    ball_score_weight_proximity: float = 0.20
+
+    # --- Phase 4: Operator modes, auto start/stop, pre-roll & background analysis ---
+    # Default operator mode: "AUTO", "SEMI-AUTO", or "MANUAL"
+    default_operator_mode: str = "AUTO"
+    # Pre-roll ring buffer duration (seconds) so late Start still captures the kick
+    preroll_seconds: float = 1.5
+    # AUTO start conditions: ball rests on spot, kicker detected nearby, then leaves clearly
+    auto_ball_rest_sec: float = 0.6
+    auto_ball_rest_radius_mult: float = 1.6
+    auto_kick_leave_margin_mult: float = 2.0
+    auto_kick_consec_frames: int = 3
+    # AUTO stop bounds (seconds)
+    auto_stop_after_exit_sec: float = 0.6
+    auto_stop_min_record_sec: float = 1.5
+    auto_stop_max_record_sec: float = 6.0
+    # Pre-warm YOLOv8n-Pose at startup so first visitor does not wait
+    prewarm_pose_on_startup: bool = True
+
+    # --- Phase 5: Health strip, reconnect, reset screen & persistent calibration ---
+    camera_stall_timeout_sec: float = 2.0
+    camera_reconnect_interval_sec: float = 2.0
+    session_calibration_file: Path = field(
+        default_factory=lambda: Path("session_outputs/session_calibration.json")
+    )
+    # Calibration sanity check thresholds
+    cal_sanity_min_post_dist_px: float = 40.0
+    cal_sanity_max_post_height_diff_ratio: float = 0.35
+    cal_sanity_ball_scale_tolerance: float = 0.65
+
     # PROVISIONAL scoring parameters (not scientifically validated coaching standards)
     provisional_ideal_torso_deg: float = 15.0
     provisional_torso_tolerance_deg: float = 25.0

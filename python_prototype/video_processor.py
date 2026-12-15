@@ -34,6 +34,7 @@ from calibration import (
     resolve_effective_calibration,
 )
 from camera_capture import cleanup_old_sessions, load_frame_timestamps
+from camera_shift import CameraShiftReference, ShiftCheckResult, estimate_camera_shift
 from config import AnalyserConfig, COCO_KEYPOINTS, SKELETON_EDGES
 from goal_detector import GoalCalibrationData, GoalDetectionResult, detect_goal_crossing
 from pose_analyser import (
@@ -45,6 +46,7 @@ from pose_analyser import (
 )
 from scoring import PerformanceScorecard, compute_performance_scorecard
 from session_state import PersonSeed
+from validity_gates import ValidityGateResult, append_fault_log, evaluate_validity_gates
 
 
 ProgressCallback = Callable[[float, str], None]
@@ -69,6 +71,8 @@ class PenaltyAnalysisReport:
     kick_window_frames: Tuple[int, int] = (0, 0)
     stage_timings_sec: Dict[str, float] = field(default_factory=dict)
     cleaned_old_files: int = 0
+    post_kick_shift: Optional[ShiftCheckResult] = None
+    validity_gate: Optional[ValidityGateResult] = None
 
     def to_display_dict(self) -> Dict[str, object]:
         cal = self.calibration if (self.calibration and self.calibration.is_valid) else None
@@ -93,9 +97,24 @@ class PenaltyAnalysisReport:
                 "tracking_confidence": self.scorecard.tracking_confidence,
                 "scale_source": self.scorecard.scale_source,
                 "impact_foot_angle_scored": self.scorecard.impact_foot_angle_scored,
+                "score_mode": self.scorecard.score_mode,
+                "ball_only_score": self.scorecard.ball_only_score,
                 "disclaimer": self.scorecard.disclaimer,
                 "notes": self.scorecard.notes,
             },
+            "validity_gate": self.validity_gate.to_dict() if self.validity_gate is not None else None,
+            "post_kick_shift": (
+                {
+                    "status": self.post_kick_shift.status,
+                    "dx_px": round(self.post_kick_shift.dx_px, 2),
+                    "dy_px": round(self.post_kick_shift.dy_px, 2),
+                    "magnitude_px": round(self.post_kick_shift.magnitude_px, 2),
+                    "method": self.post_kick_shift.method,
+                    "message": self.post_kick_shift.message,
+                }
+                if self.post_kick_shift is not None
+                else None
+            ),
             "ball_metrics": {
                 "detected_frames": self.ball_summary.detected_frames,
                 "in_flight_frames": self.ball_summary.in_flight_frames,
@@ -493,6 +512,11 @@ def analyse_penalty_video(
     progress_cb: Optional[ProgressCallback] = None,
     goal_calibration: Optional[GoalCalibrationData] = None,
     person_seed: Optional[PersonSeed] = None,
+    shift_reference: Optional[CameraShiftReference] = None,
+    measured_fps: Optional[float] = None,
+    dropped_frames: int = 0,
+    prewarmed_pose_analyser: Optional[PoseAnalyser] = None,
+    log_faults: bool = True,
 ) -> PenaltyAnalysisReport:
     """Run full single-kick analysis (kick-window pose + optional 3 annotated JPEG snapshots)."""
 
@@ -526,16 +550,48 @@ def analyse_penalty_video(
     width, height, fps = 0, 0, 30.0
     processed_count = 0
     tracker: Optional[ClickedBallTracker] = None
+    last_frame_bgr: Optional[np.ndarray] = None
 
     for idx, t_sec, frame, w, h, v_fps in _iter_video_frames(video_path, timestamps_sec, 1):
         width, height, fps = w, h, v_fps
+        last_frame_bgr = frame
         if tracker is None:
+            goal_center_xy = None
+            if goal_calibration is not None and goal_calibration.is_valid:
+                posts = goal_calibration.get_posts_px(w, h)
+                goal_center_xy = (
+                    0.25
+                    * (
+                        posts["post1_bottom"][0]
+                        + posts["post1_top"][0]
+                        + posts["post2_bottom"][0]
+                        + posts["post2_top"][0]
+                    ),
+                    0.25
+                    * (
+                        posts["post1_bottom"][1]
+                        + posts["post1_top"][1]
+                        + posts["post2_bottom"][1]
+                        + posts["post2_top"][1]
+                    ),
+                )
             tracker = ClickedBallTracker(
                 seed=ball_seed,
                 frame_width=w,
                 frame_height=h,
                 shake_fg_ratio_threshold=config.shake_fg_ratio_threshold,
                 min_flight_frames_for_high_conf=config.min_flight_frames_for_high_conf,
+                goal_center_xy=goal_center_xy,
+                roi_spot_radius_mult=config.ball_roi_spot_radius_mult,
+                roi_corridor_half_width_px=config.ball_roi_corridor_half_width_px,
+                min_radius_ratio=config.ball_min_radius_ratio,
+                max_radius_ratio=config.ball_max_radius_ratio,
+                score_weights=(
+                    config.ball_score_weight_colour,
+                    config.ball_score_weight_motion,
+                    config.ball_score_weight_size,
+                    config.ball_score_weight_proximity,
+                ),
             )
         processed_count += 1
         det = tracker.update(frame, idx, t_sec)
@@ -567,12 +623,19 @@ def analyse_penalty_video(
     # ------------------------------------------------------------------
     _report(0.32, f"Stage 2/4: Running YOLOv8n-Pose on kick window (frames {win_start}-{win_end})...")
     t_pose_start = time.perf_counter()
-    pose_analyser = PoseAnalyser(
-        model_path=config.pose_model_path,
-        conf_threshold=config.keypoint_conf_threshold,
-        imgsz=config.pose_imgsz,
-        device=config.device,
-    )
+    owns_pose_analyser = prewarmed_pose_analyser is None
+    if prewarmed_pose_analyser is not None:
+        pose_analyser = prewarmed_pose_analyser
+        pose_analyser.conf_threshold = config.keypoint_conf_threshold
+        pose_analyser.imgsz = config.pose_imgsz
+        pose_analyser.device = config.device
+    else:
+        pose_analyser = PoseAnalyser(
+            model_path=config.pose_model_path,
+            conf_threshold=config.keypoint_conf_threshold,
+            imgsz=config.pose_imgsz,
+            device=config.device,
+        )
     raw_pose_frames: List[PoseFrameMetrics] = []
     pose_done = 0
     scaled_person_xy = person_seed.scaled_xy(width, height) if person_seed is not None else None
@@ -597,8 +660,9 @@ def analyse_penalty_video(
             frac = 0.32 + 0.48 * min(1.0, pose_done / float(max(1, window_len // max(1, config.frame_stride))))
             _report(frac, f"Stage 2/4: YOLOv8n-Pose ({pose_done}/{window_len} window frames)...")
 
-    del pose_analyser
-    gc.collect()
+    if owns_pose_analyser:
+        del pose_analyser
+        gc.collect()
     stage_timings["pose_estimation_sec"] = round(time.perf_counter() - t_pose_start, 2)
 
     # ------------------------------------------------------------------
@@ -670,6 +734,30 @@ def analyse_penalty_video(
         ball_seed_frame_size=ball_seed.frame_size,
         ball_diameter_m=config.ball_diameter_m,
     )
+    # Post-kick camera-shift check (goal line remains frozen during kick)
+    post_kick_shift: Optional[ShiftCheckResult] = None
+    if shift_reference is not None and last_frame_bgr is not None:
+        post_kick_shift = estimate_camera_shift(
+            shift_reference,
+            last_frame_bgr,
+            config,
+            is_rgb=False,
+            frozen=True,
+        )
+
+    validity_gate = evaluate_validity_gates(
+        ball_summary=ball_summary,
+        pose_summary=pose_summary,
+        scorecard=scorecard,
+        config=config,
+        video_fps=fps,
+        measured_fps=measured_fps,
+        dropped_frames=dropped_frames,
+        post_kick_shift=post_kick_shift,
+    )
+    if not validity_gate.passed and log_faults:
+        append_fault_log(out_dir, validity_gate, video_path=video_path)
+
     stage_timings["scoring_sec"] = round(time.perf_counter() - t_score_start, 2)
 
     # ------------------------------------------------------------------
@@ -722,4 +810,6 @@ def analyse_penalty_video(
         kick_window_frames=(win_start, win_end),
         stage_timings_sec=stage_timings,
         cleaned_old_files=cleaned_files,
+        post_kick_shift=post_kick_shift,
+        validity_gate=validity_gate,
     )

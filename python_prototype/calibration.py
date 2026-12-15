@@ -77,6 +77,16 @@ class CalibrationData:
             return None
         return float(m_s * 3.6)
 
+    def shifted_by(self, dx_px: float, dy_px: float) -> "CalibrationData":
+        """Return a copy with reference endpoints shifted by (dx_px, dy_px)."""
+        return CalibrationData(
+            point_a=(self.point_a[0] + dx_px, self.point_a[1] + dy_px),
+            point_b=(self.point_b[0] + dx_px, self.point_b[1] + dy_px),
+            known_length_m=self.known_length_m,
+            reference_label=self.reference_label,
+            source_kind=self.source_kind,
+        )
+
     def to_summary_dict(self) -> dict:
         return {
             "is_valid": self.is_valid,

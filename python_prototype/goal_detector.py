@@ -162,6 +162,30 @@ class GoalCalibrationData:
             "post2_top": (self.post2_top_norm[0] * w, self.post2_top_norm[1] * h),
         }
 
+    def shifted_by(self, dx_px: float, dy_px: float) -> "GoalCalibrationData":
+        """Return a new GoalCalibrationData shifted by (dx_px, dy_px) in reference frame pixels."""
+        w = float(self.ref_frame_size[0] or 1)
+        h = float(self.ref_frame_size[1] or 1)
+        dx_n = dx_px / w
+        dy_n = dy_px / h
+
+        def _clamp(pt: Point2D) -> Point2D:
+            return (
+                max(0.0, min(1.0, pt[0] + dx_n)),
+                max(0.0, min(1.0, pt[1] + dy_n)),
+            )
+
+        return GoalCalibrationData(
+            post1_bottom_norm=_clamp(self.post1_bottom_norm),
+            post1_top_norm=_clamp(self.post1_top_norm),
+            post2_bottom_norm=_clamp(self.post2_bottom_norm),
+            post2_top_norm=_clamp(self.post2_top_norm),
+            ref_frame_size=self.ref_frame_size,
+            goal_height_m=self.goal_height_m,
+            post1_length_m=self.post1_length_m,
+            post2_length_m=self.post2_length_m,
+        )
+
     def get_canonical_quad_px(
         self, frame_w: Optional[int] = None, frame_h: Optional[int] = None
     ) -> Tuple[Point2D, Point2D, Point2D, Point2D]:

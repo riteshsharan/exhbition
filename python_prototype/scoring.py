@@ -46,6 +46,8 @@ class PerformanceScorecard:
     tracking_confidence: str = "HIGH"  # "HIGH" or "LOW"
     low_confidence: bool = False
     impact_foot_angle_scored: bool = False
+    score_mode: str = "full"  # "full" or "ball_only"
+    ball_only_score: Optional[int] = None
     notes: List[str] = field(default_factory=list)
     disclaimer: str = PROVISIONAL_DISCLAIMER
 
@@ -183,13 +185,28 @@ def compute_performance_scorecard(
     # ------------------------------------------------------------------
     # 4. COMBINED OVERALL SCORE (preserves exact baseline formula)
     # ------------------------------------------------------------------
+    score_mode = "full"
+    ball_only_score: Optional[int] = None
     if form_score is not None and technique_score is not None and power_score is not None:
         overall_score: Optional[int] = int((form_score + technique_score + power_score) / 3)
     else:
         overall_score = None
-        notes.append(
-            "Overall score omitted because one or more component scores lacked reliable CV detections."
-        )
+        if (
+            tracking_conf == "HIGH"
+            and power_score is not None
+            and (pose_summary.detected_frames == 0 or (form_score is None and technique_score is None))
+        ):
+            score_mode = "ball_only"
+            ball_only_score = power_score
+            low_confidence = False
+            notes.append(
+                "BALL-ONLY SCORE: Pose data unavailable or low confidence; "
+                "scored from ball speed only (form & technique omitted)."
+            )
+        else:
+            notes.append(
+                "Overall score omitted because one or more component scores lacked reliable CV detections."
+            )
 
     return PerformanceScorecard(
         form_score=form_score,
@@ -203,5 +220,7 @@ def compute_performance_scorecard(
         tracking_confidence=tracking_conf,
         low_confidence=low_confidence,
         impact_foot_angle_scored=impact_angle_scored,
+        score_mode=score_mode,
+        ball_only_score=ball_only_score,
         notes=notes,
     )
