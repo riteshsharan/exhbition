@@ -20,10 +20,10 @@ class AnalyserConfig:
     pose_model_path: str = "yolov8n-pose.pt"
 
     # CPU-friendly inference knobs for Intel Core i3-1215U (8 GB RAM)
-    # Default 480 balances pose accuracy and ~15 s total analysis time on CPU.
-    pose_imgsz: int = 480
+    # Default 320 keeps CPU pose inference fast; frame_stride > 1 skips frames in kick window.
+    pose_imgsz: int = 320
     device: str = "cpu"
-    frame_stride: int = 1  # Pose frame stride inside kick window (ball tracker always sees every frame)
+    frame_stride: int = 1  # Optional frame skipping inside kick window (1 = every frame, 2 = every 2nd)
 
     # Automatic kick window around ball launch (stationary -> flying)
     kick_window_before_sec: float = 0.7

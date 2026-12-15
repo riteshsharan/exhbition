@@ -4,46 +4,12 @@ Shared by the click-to-select tracker (ball_tracker.py), pose_analyser.py
 (reusing the same trajectory smoother for kicking-foot speed), and scoring.py.
 """
 
-from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 import math
 
 import numpy as np
 
-
-@dataclass
-class BallFrameDetection:
-    frame_index: int
-    timestamp_sec: float
-    bbox_xyxy: Tuple[float, float, float, float]
-    center_xy: Tuple[float, float]
-    confidence: float
-    displacement_px: Optional[float] = None
-    dt_sec: Optional[float] = None
-    speed_px_s: Optional[float] = None
-    smoothed_speed_px_s: Optional[float] = None
-    rejected_outlier: bool = False
-    in_flight: bool = False
-    apparent_radius_px: Optional[float] = None
-
-
-@dataclass
-class BallAnalysisSummary:
-    detections: Dict[int, BallFrameDetection]
-    detected_frames: int
-    total_processed_frames: int
-    peak_speed_px_s: Optional[float]
-    peak_speed_frame: Optional[int]
-    mean_speed_px_s: Optional[float]
-    total_path_length_px: float
-    used_real_timestamps: bool
-    launch_frame: Optional[int] = None
-    launch_time_sec: Optional[float] = None
-    in_flight_frames: int = 0
-    longest_flight_gap: int = 0
-    shake_frame_count: int = 0
-    tracking_confidence: str = "HIGH"  # "HIGH" or "LOW"
-    peak_speed_flagged_low_conf: bool = False
+from analysis_types import BallAnalysisSummary, BallFrameDetection
 
 
 def smooth_trajectory_speeds(

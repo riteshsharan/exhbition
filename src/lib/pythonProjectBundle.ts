@@ -3,6 +3,7 @@ import type { PythonFileItem } from '../types/analysis';
 
 import penaltyBoothPy from '../../python_prototype/penalty_booth.py?raw';
 import requirementsTxt from '../../python_prototype/requirements.txt?raw';
+import analysisTypesPy from '../../python_prototype/analysis_types.py?raw';
 import configPy from '../../python_prototype/config.py?raw';
 import cameraCapturePy from '../../python_prototype/camera_capture.py?raw';
 import ballTrackerPy from '../../python_prototype/ball_tracker.py?raw';
@@ -27,14 +28,14 @@ export const PYTHON_PROJECT_FILES: PythonFileItem[] = [
   {
     filename: 'penalty_booth.py',
     stage: 'Single-File · Side Camera',
-    summary: 'Standalone OpenCV + NumPy side-camera penalty booth: 2-post goal line (left/right post), click/box ball tracker, cross-product crossing (GOAL/WIDE/MISS), 0-100 score with Result/Power/Placement breakdown, speed bands, coaching tips, optional daily rank, CSV + snapshots, and --selftest.',
+    summary: 'Standalone OpenCV + NumPy side-camera penalty booth: 2-post goal line (left/right post), click/box ball tracker, cross-product crossing (GOAL/WIDE/MISS), 0-100 score with Result/Power/Placement breakdown, speed bands, coaching tips, CSV + snapshots, and --selftest.',
     language: 'python',
     content: penaltyBoothPy,
   },
   {
     filename: 'app.py',
-    stage: 'Stage 7 · UI',
-    summary: 'Live-only Gradio booth UI with Session Setup (Reference Object, Known Length, Post 1 & Post 2 lengths locked via Start Session), Per-Person calibration, Kick-again / Miss-penalty scorecard headers, Impact Foot Angle, and 3 key snapshots.',
+    stage: 'Main Entry · Gradio Live Booth',
+    summary: 'Single live-camera Gradio booth UI (`python app.py`) with startup-loaded YOLOv8n-pose worker, 2-post + click-ball setup, one-kick state machine, GOAL/WIDE/MISS verdict, 0-100 score, Result/Power/Placement breakdown, speed word, and coaching tip.',
     language: 'python',
     content: appPy,
   },
@@ -109,9 +110,16 @@ export const PYTHON_PROJECT_FILES: PythonFileItem[] = [
     content: scoringPy,
   },
   {
+    filename: 'analysis_types.py',
+    stage: 'Shared Types',
+    summary: 'Stdlib-only shared dataclasses and constants (BallFrameDetection, PoseFrameMetrics, GoalDetectionResult) so scoring.py stays standalone without cv2 or ultralytics.',
+    language: 'python',
+    content: analysisTypesPy,
+  },
+  {
     filename: 'config.py',
     stage: 'Shared Config',
-    summary: 'Centralised live camera settings, kick-window bounds, imgsz=480 default, provisional targets, and tunable HIGH/MEDIUM/LOW miss-penalty factors and caps.',
+    summary: 'Centralised live camera settings, kick-window bounds, imgsz=320 CPU default + optional frame_stride skipping, provisional targets, and tunable HIGH/MEDIUM/LOW miss-penalty factors and caps.',
     language: 'python',
     content: configPy,
   },

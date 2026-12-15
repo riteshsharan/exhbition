@@ -16,8 +16,7 @@ Key features:
   coaching tip, hype overlay, CSV + PNGs.
 - Supports local camera indices (MJPG preferred) and IP/RTSP URLs via --camera.
 
-No GPU, no heavy models, no video uploads, no Gradio/web server, and strictly
-football penalties only (no cricket / LBW features).
+No GPU, no video uploads, and strictly football penalties only.
 
 requirements.txt:
     opencv-contrib-python>=4.8.0   # Needed for CSRT tracker (cv2.legacy.TrackerCSRT_create)
@@ -172,6 +171,12 @@ CONFIG = {
     "GOAL_FLASH_HZ": 4.5,               # Border flash frequency on GOAL
     "RESULTS_CSV_PATH": "results.csv",
     "SNAPSHOT_DIR": "snapshots",
+
+    # --- Live YOLOv8n-Pose (CPU-only, decoupled background worker) ---
+    "POSE_MODEL_PATH": "yolov8n-pose.pt",
+    "POSE_IMGSZ": 320,
+    "POSE_FRAME_STRIDE": 3,
+    "POSE_CONF_THRESHOLD": 0.50,
 }
 
 
@@ -1866,7 +1871,8 @@ class ResultPanel:
             cv2.rectangle(canvas, (6, 6), (w - 7, h - 7), border_col, 14)
 
         # Count-up score animation over ~1.5 s
-        if for_snapshot or elapsed_sec >= CONFIG["SCORE_COUNTUP_SEC"]:
+        is_final_score = for_snapshot or elapsed_sec >= CONFIG["SCORE_COUNTUP_SEC"]
+        if is_final_score:
             shown_score = record.score
         else:
             frac = max(0.0, min(1.0, elapsed_sec / max(0.1, float(CONFIG["SCORE_COUNTUP_SEC"]))))
@@ -1896,8 +1902,8 @@ class ResultPanel:
             font=cv2.FONT_HERSHEY_SIMPLEX,
         )
 
-        _draw_centered_box_text(canvas, record.rank_title, int(h * 0.61), 1.38 * s_factor, accent, max(2, int(4 * s_factor)), pad_x=30, pad_y=12)
-        _draw_centered_box_text(canvas, record.detail_line, int(h * 0.72), 0.92 * s_factor, (235, 240, 246), max(2, int(2 * s_factor)), pad_x=24, pad_y=10)
+        _draw_centered_box_text(canvas, record.rank_title, int(h * 0.60), 1.38 * s_factor, accent, max(2, int(4 * s_factor)), pad_x=30, pad_y=12)
+        _draw_centered_box_text(canvas, record.detail_line, int(h * 0.71), 0.92 * s_factor, (235, 240, 246), max(2, int(2 * s_factor)), pad_x=24, pad_y=10)
 
         # Optional daily rank (GOAL only, when SHOW_RANK_TODAY is True) + wrapped coaching tip
         show_rank = bool(CONFIG["SHOW_RANK_TODAY"]) and record.result == "GOAL" and bool(record.rank_today_text)
@@ -1915,7 +1921,7 @@ class ResultPanel:
             )
             tip_y = int(h * 0.86)
         else:
-            tip_y = int(h * 0.83)
+            tip_y = int(h * 0.82)
 
         if record.tip_line:
             _draw_centered_wrapped_box_text(
@@ -2002,13 +2008,19 @@ class KickStateMachine:
     STATE_TRACKING = "TRACKING"
     STATE_RESULT = "RESULT"
 
-    def __init__(self, goal_width_m: float) -> None:
+    def __init__(self, goal_width_m: float, pose_worker: Optional[object] = None) -> None:
         self.goal_width_m = goal_width_m
         self.state = self.STATE_SETUP_GOAL
         self.goal_clicks: List[Tuple[int, int]] = []
         self.goal_detector: Optional[GoalLineDetector] = None
         self.ball_tracker = BallTracker()
         self.debug_mode: bool = True
+
+        # Optional decoupled YOLOv8n-pose worker (loaded once at startup)
+        self._pose_worker: Optional[object] = pose_worker
+        self._latest_pose: Optional[object] = None
+        self._kick_pose: Optional[object] = None
+        self._pose_frame_idx: int = 0
 
         self._ball_drag_start: Optional[Tuple[int, int]] = None
         self._ball_drag_curr: Optional[Tuple[int, int]] = None
@@ -2033,6 +2045,7 @@ class KickStateMachine:
         self._kick_start = None
         self._kick_speeds_px_s = []
         self._kick_trail = []
+        self._kick_pose = None
         self.result_record = None
         self._result_base_frame = None
         if self.goal_detector is None:
@@ -2045,6 +2058,46 @@ class KickStateMachine:
         else:
             self.state = self.STATE_SETUP_BALL
             self.status_hint = "Recovered from error. Click on the ball (or press [B])."
+
+    def handle_click(self, x: int, y: int, frame: Optional["np.ndarray"], timestamp: float) -> None:
+        """Single-click entry point for GUI frontends (goal posts first, then ball)."""
+        if frame is None:
+            return
+        if self.state == self.STATE_SETUP_GOAL:
+            self.on_mouse(cv2.EVENT_LBUTTONDOWN, int(x), int(y), frame, timestamp)
+            return
+        can_pick_ball = (
+            self.state == self.STATE_SETUP_BALL
+            or (self.state == self.STATE_READY and self.ball_tracker.is_lost)
+        )
+        if not can_pick_ball:
+            return
+        self.ball_tracker.init(frame, int(x), int(y), timestamp, bbox=None)
+        self._last_sample = self.ball_tracker.samples[-1] if self.ball_tracker.samples else None
+        if self.goal_detector is not None and self.ball_tracker.samples:
+            s0 = self.ball_tracker.samples[-1]
+            self.goal_detector.set_kicker_side_from_point((s0.x, s0.y))
+        if self.state == self.STATE_READY:
+            self._kick_trigger.reset()
+            self.status_hint = "Ball re-locked. Hold ball still for 1.0 s to arm..."
+        else:
+            self.status_hint = f"Ball locked ({self.ball_tracker.tracker_mode}). Click Start / Arm Kick."
+
+    def arm_kick(self, frame: Optional["np.ndarray"], timestamp: float) -> None:
+        """Arm the one-kick detector (same action as pressing [SPACE])."""
+        self.on_key(ord(" "), frame, timestamp)
+
+    def next_visitor(self) -> None:
+        """Clear previous kick & ball while keeping goalposts (same action as pressing [N])."""
+        self.on_key(ord("n"), None, time.perf_counter())
+
+    def reset_ball(self) -> None:
+        """Clear ball selection & result while keeping goalposts (same action as pressing [B])."""
+        self.on_key(ord("b"), None, time.perf_counter())
+
+    def reset_all(self) -> None:
+        """Clear goalposts, ball, and result (same action as pressing [G])."""
+        self.on_key(ord("g"), None, time.perf_counter())
 
     def on_mouse(self, event: int, x: int, y: int, frame: Optional["np.ndarray"], timestamp: float) -> None:
         if frame is None:
@@ -2109,6 +2162,7 @@ class KickStateMachine:
             self.goal_detector = None
             self.result_record = None
             self._result_base_frame = None
+            self._kick_pose = None
             self._ball_drag_start = None
             self._ball_drag_curr = None
             self._kick_trigger.reset()
@@ -2119,6 +2173,7 @@ class KickStateMachine:
             self._last_sample = None
             self.result_record = None
             self._result_base_frame = None
+            self._kick_pose = None
             self._ball_drag_start = None
             self._ball_drag_curr = None
             self._kick_trigger.reset()
@@ -2131,6 +2186,7 @@ class KickStateMachine:
         elif key_char == "n":
             self.result_record = None
             self._result_base_frame = None
+            self._kick_pose = None
             self._kick_trigger.reset()
             self._kick_start = None
             self._kick_speeds_px_s = []
@@ -2158,6 +2214,7 @@ class KickStateMachine:
                         self.goal_detector.set_kicker_side_from_point((last.x, last.y))
                 self._kick_trigger.reset()
                 self._kick_start = None
+                self._kick_pose = None
                 self._kick_speeds_px_s = []
                 self._kick_trail = []
                 self.state = self.STATE_READY
@@ -2210,6 +2267,16 @@ class KickStateMachine:
             )
         self._last_sample = sample
 
+        # Decoupled live YOLOv8n-pose update (non-blocking; graceful if unavailable or no person)
+        if self._pose_worker is not None:
+            try:
+                self._pose_frame_idx += 1
+                ball_xy = (sample.x, sample.y) if sample is not None else None
+                self._pose_worker.submit(frame, self._pose_frame_idx, timestamp, ball_seed_xy=ball_xy)
+                self._latest_pose = self._pose_worker.get_latest_pose()
+            except Exception:
+                self._latest_pose = None
+
         if self.state == self.STATE_SETUP_BALL and self.ball_tracker.is_initialized and self.ball_tracker.is_lost:
             self.status_hint = "Ball lost, click the ball again"
 
@@ -2227,6 +2294,19 @@ class KickStateMachine:
 
     def _compose_live_display(self, frame: "np.ndarray", sample: Optional[BallSample]) -> "np.ndarray":
         display = frame.copy()
+
+        # Overlay live pose skeleton if a person was detected (never blocks or crashes if None)
+        if self._latest_pose is not None:
+            try:
+                from pose_analyser import draw_pose_skeleton
+
+                draw_pose_skeleton(
+                    display,
+                    self._latest_pose,
+                    conf_threshold=float(CONFIG["POSE_CONF_THRESHOLD"]),
+                )
+            except Exception:
+                pass
 
         # Draw goal line during setup or when debug overlay is active
         if self.debug_mode or self.state == self.STATE_SETUP_GOAL:
@@ -2283,6 +2363,7 @@ class KickStateMachine:
         elif event == "KICK":
             self.state = self.STATE_TRACKING
             self._kick_start = timestamp
+            self._kick_pose = self._latest_pose
             self._kick_speeds_px_s = []
             if not sample.predicted and sample.speed_px_s > 0.0:
                 self._kick_speeds_px_s.append(sample.speed_px_s)
@@ -2739,9 +2820,24 @@ def main() -> int:
         return 0
 
     camera_source = parse_camera_source(args.camera)
+    pose_worker = None
+    try:
+        from pose_analyser import AsyncPoseWorker
+
+        pose_worker = AsyncPoseWorker(
+            model_path=str(CONFIG["POSE_MODEL_PATH"]),
+            conf_threshold=float(CONFIG["POSE_CONF_THRESHOLD"]),
+            imgsz=int(CONFIG["POSE_IMGSZ"]),
+            device="cpu",
+            frame_stride=int(CONFIG["POSE_FRAME_STRIDE"]),
+        )
+        print(f"[Pose] {pose_worker.status_message}")
+    except Exception as exc:
+        print(f"[Pose] Pose worker disabled ({exc}). Ball and goal tracking remain active.")
+
     stream = CameraStream(camera_source)
     stream.start()
-    fsm = KickStateMachine(goal_width_m=args.goal_width)
+    fsm = KickStateMachine(goal_width_m=args.goal_width, pose_worker=pose_worker)
     latest: List[Optional["np.ndarray"]] = [None]
     latest_ts: List[float] = [time.perf_counter()]
     ui_dirty: List[bool] = [True]
@@ -2831,6 +2927,8 @@ def main() -> int:
         pass
     finally:
         stream.stop()
+        if pose_worker is not None:
+            pose_worker.stop()
         try:
             cv2.destroyAllWindows()
         except Exception:
