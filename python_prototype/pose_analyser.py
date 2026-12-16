@@ -234,6 +234,8 @@ class PoseAnalyser:
         self.conf_threshold = conf_threshold
         self.imgsz = imgsz
         self.device = device
+        with _SHARED_ANALYSER_LOCK:
+            self._predict_lock = _MODEL_PREDICT_LOCKS.setdefault(id(self.model), threading.Lock())
 
     def detect_frame(
         self,
@@ -244,12 +246,13 @@ class PoseAnalyser:
         person_seed_xy: Optional[Tuple[float, float]] = None,
     ) -> Optional[PoseFrameMetrics]:
         """Run YOLOv8n-Pose on one frame and extract the selected kicker."""
-        results = self.model.predict(
-            source=frame_bgr,
-            imgsz=self.imgsz,
-            device=self.device,
-            verbose=False,
-        )
+        with self._predict_lock:
+            results = self.model.predict(
+                source=frame_bgr,
+                imgsz=self.imgsz,
+                device=self.device,
+                verbose=False,
+            )
         if not results or results[0].keypoints is None or len(results[0].keypoints) == 0:
             return None
 
@@ -290,6 +293,7 @@ class PoseAnalyser:
 
 _SHARED_ANALYSER_LOCK = threading.Lock()
 _SHARED_ANALYSERS: Dict[Tuple[str, int, str], PoseAnalyser] = {}
+_MODEL_PREDICT_LOCKS: Dict[int, threading.Lock] = {}
 
 
 def get_shared_pose_analyser(
@@ -408,7 +412,9 @@ class AsyncPoseWorker:
         self._lock = threading.Lock()
         self._has_work = threading.Event()
         self._stop_event = threading.Event()
-        self._pending: Optional[Tuple[np.ndarray, int, float, Optional[Tuple[float, float]]]] = None
+        self._pending: Optional[
+            Tuple[np.ndarray, int, float, Optional[Tuple[float, float]], Optional[Tuple[float, float]]]
+        ] = None
         self._latest_pose: Optional[PoseFrameMetrics] = None
         self._submit_count: int = 0
         self._processed_count: int = 0
@@ -424,6 +430,7 @@ class AsyncPoseWorker:
         frame_index: int,
         timestamp_sec: float,
         ball_seed_xy: Optional[Tuple[float, float]] = None,
+        person_seed_xy: Optional[Tuple[float, float]] = None,
     ) -> bool:
         """Queue the latest frame non-blockingly; returns True if accepted for inference."""
         if not self.is_ready or frame_bgr is None or self._stop_event.is_set():
@@ -433,7 +440,13 @@ class AsyncPoseWorker:
             return False
         with self._lock:
             # Overwrite any unprocessed older frame so lag/backlog can never accumulate
-            self._pending = (frame_bgr.copy(), int(frame_index), float(timestamp_sec), ball_seed_xy)
+            self._pending = (
+                frame_bgr.copy(),
+                int(frame_index),
+                float(timestamp_sec),
+                ball_seed_xy,
+                person_seed_xy,
+            )
             self._has_work.set()
         return True
 
@@ -472,13 +485,14 @@ class AsyncPoseWorker:
                 self._has_work.clear()
             if job is None or self._analyser is None:
                 continue
-            frame_bgr, frame_idx, ts_sec, ball_xy = job
+            frame_bgr, frame_idx, ts_sec, ball_xy, person_xy = job
             try:
                 pose = self._analyser.detect_frame(
                     frame_bgr,
                     frame_index=frame_idx,
                     timestamp_sec=ts_sec,
                     ball_seed_xy=ball_xy,
+                    person_seed_xy=person_xy,
                 )
             except Exception:
                 pose = None

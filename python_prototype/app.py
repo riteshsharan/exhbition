@@ -12,7 +12,10 @@ Live-recording workflow (stationary camera, NO file uploads, NO replay video):
 6. Operator clicks Reset for Next Visitor (ball selection and calibration are kept).
 """
 
+import argparse
 from pathlib import Path
+import threading
+import time
 from typing import Dict, List, Optional, Tuple
 
 import cv2
@@ -52,7 +55,13 @@ from camera_capture import (
 from camera_shift import CameraShiftReference, ShiftCheckResult, build_shift_reference, estimate_camera_shift
 from config import AnalyserConfig
 from goal_detector import GoalCalibrationData, build_goal_calibration_from_points
-from pose_analyser import IMPACT_FOOT_ANGLE_NOTE, PoseAnalyser
+from pose_analyser import (
+    AsyncPoseWorker,
+    IMPACT_FOOT_ANGLE_NOTE,
+    PoseAnalyser,
+    draw_pose_skeleton,
+    get_shared_pose_analyser,
+)
 from preflight import format_preflight_markdown, print_preflight_report, run_preflight_checks
 from session_state import (
     PersonSeed,
@@ -87,6 +96,48 @@ LIVE_BUFFER = LiveCameraBuffer(
 AUTO_MONITOR = AutoTriggerMonitor(CONFIG)
 ANALYSIS_QUEUE = BackgroundAnalysisQueue()
 PREWARMED_POSE: Optional[PoseAnalyser] = None
+LIVE_POSE_WORKER: Optional[AsyncPoseWorker] = None
+POSE_STATUS_MESSAGE: str = "Pose model not initialised yet."
+_POSE_INIT_LOCK = threading.Lock()
+_LIVE_POSE_FRAME_ID: int = 0
+
+
+def initialize_pose_once() -> str:
+    """Lazily import ultralytics and load yolov8n-pose.pt ONCE at startup (never per frame)."""
+    global PREWARMED_POSE, LIVE_POSE_WORKER, POSE_STATUS_MESSAGE
+    with _POSE_INIT_LOCK:
+        if LIVE_POSE_WORKER is not None and PREWARMED_POSE is not None:
+            return POSE_STATUS_MESSAGE
+        live_imgsz = min(416, max(320, int(CONFIG.pose_imgsz)))
+        live_stride = 3  # Tuned for i3-1215U CPU live preview without blocking capture
+        try:
+            PREWARMED_POSE = get_shared_pose_analyser(
+                model_path=CONFIG.pose_model_path,
+                conf_threshold=CONFIG.keypoint_conf_threshold,
+                imgsz=int(CONFIG.pose_imgsz),
+                device=CONFIG.device,
+            )
+            dummy = np.zeros((320, 320, 3), dtype=np.uint8)
+            PREWARMED_POSE.detect_frame(dummy, 0, 0.0)
+            LIVE_POSE_WORKER = AsyncPoseWorker(
+                model_path=CONFIG.pose_model_path,
+                conf_threshold=CONFIG.keypoint_conf_threshold,
+                imgsz=live_imgsz,
+                device=CONFIG.device,
+                frame_stride=live_stride,
+                analyser=PREWARMED_POSE,
+            )
+            POSE_STATUS_MESSAGE = (
+                f"YOLOv8n-pose loaded once at startup (live imgsz={live_imgsz}, "
+                f"every {live_stride} frames, CPU)."
+            )
+        except Exception as exc:
+            PREWARMED_POSE = None
+            LIVE_POSE_WORKER = None
+            POSE_STATUS_MESSAGE = (
+                f"Pose unavailable (app & ball/goal tracking remain active): {exc}"
+            )
+        return POSE_STATUS_MESSAGE
 
 
 def _extract_first_frame_rgb(video_path: str) -> Optional[np.ndarray]:
@@ -349,6 +400,65 @@ def _render_gridded_frame(
     return gridded
 
 
+def _scale_ball_seed_xy(seed: Optional[BallSeed], width: int, height: int) -> Optional[Tuple[float, float]]:
+    if seed is None:
+        return None
+    sx = width / float(seed.frame_size[0] or width or 1)
+    sy = height / float(seed.frame_size[1] or height or 1)
+    return (seed.point_xy[0] * sx, seed.point_xy[1] * sy)
+
+
+def _render_live_frame_with_overlays(
+    frame_bgr: Optional[np.ndarray],
+    seed: Optional[BallSeed],
+    points: List[Tuple[float, float]],
+    goal_posts_norm: Optional[Dict[str, List[Tuple[float, float]]]] = None,
+    goal_cal: Optional[GoalCalibrationData] = None,
+    person_seed: Optional[PersonSeed] = None,
+    submit_pose: bool = True,
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], bool]:
+    """Overlay decoupled live YOLOv8n-pose skeleton + existing grid/goal/seed overlays.
+
+    Returns `(raw_rgb, annotated_rgb, person_detected)`.
+    """
+    global _LIVE_POSE_FRAME_ID
+    if frame_bgr is None:
+        return None, None, False
+
+    raw_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    display_bgr = frame_bgr.copy()
+    person_detected = False
+
+    if LIVE_POSE_WORKER is not None and LIVE_POSE_WORKER.is_ready:
+        fh, fw = display_bgr.shape[:2]
+        b_xy = _scale_ball_seed_xy(seed, fw, fh)
+        p_xy = person_seed.scaled_xy(fw, fh) if person_seed is not None else None
+        if submit_pose:
+            _LIVE_POSE_FRAME_ID += 1
+            try:
+                LIVE_POSE_WORKER.submit(
+                    display_bgr,
+                    _LIVE_POSE_FRAME_ID,
+                    time.perf_counter(),
+                    ball_seed_xy=b_xy,
+                    person_seed_xy=p_xy,
+                )
+            except Exception:
+                pass
+        live_pose = LIVE_POSE_WORKER.get_latest_pose()
+        if live_pose is not None:
+            person_detected = True
+            display_bgr = draw_pose_skeleton(
+                display_bgr,
+                live_pose,
+                conf_threshold=CONFIG.keypoint_conf_threshold,
+            )
+
+    display_rgb = cv2.cvtColor(display_bgr, cv2.COLOR_BGR2RGB)
+    annotated = _render_gridded_frame(display_rgb, seed, points, goal_posts_norm, goal_cal, person_seed)
+    return raw_rgb, annotated, person_detected
+
+
 def _disk_warning_suffix() -> str:
     free_gb = get_free_disk_space_gb(CONFIG.output_dir)
     if free_gb < CONFIG.min_free_disk_gb:
@@ -486,6 +596,8 @@ def _format_report_outputs(report: PenaltyAnalysisReport):
 
 
 def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
+    pose_status_msg = initialize_pose_once()
+
     with gr.Blocks(title="Football Penalty Kick Analyser — Beta v2") as demo:
         gr.Markdown(
             "# Football Penalty Kick Analyser (Beta v2)\n"
@@ -494,6 +606,7 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
         )
         if preflight_md:
             gr.Markdown(preflight_md)
+        pose_status_md = gr.Markdown(f"**Pose Model:** {pose_status_msg}")
 
         saved_cal = load_session_calibration(CONFIG.session_calibration_file)
         init_cal_pts = [tuple(pt) for pt in saved_cal["cal_points"]] if saved_cal else []
@@ -547,10 +660,11 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
             with gr.Column(scale=1):
                 gr.Markdown("### 1. Live Stationary Camera")
                 camera_source_input = gr.Textbox(
-                    label="Camera Source (index like 0 / 1, or Smartphone IP URL)",
+                    label="Camera Source (index 0 / 1 / 2, or phone stream URL e.g. DroidCam / Iriun / IP Webcam)",
                     value=str(CONFIG.camera_source),
-                    placeholder="0 or http://192.168.1.50:8080/video",
+                    placeholder="0, 1, 2 or http://192.168.1.50:8080/video",
                 )
+                camera_error_md = gr.Markdown(value="", visible=False)
                 operator_mode_radio = gr.Radio(
                     choices=[MODE_AUTO, MODE_SEMI_AUTO, MODE_MANUAL],
                     value=CONFIG.default_operator_mode,
@@ -558,16 +672,17 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                 )
                 with gr.Row():
                     scan_cam_btn = gr.Button("Scan Cameras (0-4)")
-                    test_cam_btn = gr.Button("Test Camera & Grab Frame")
+                    test_cam_btn = gr.Button("Connect / Test Camera")
                 with gr.Row():
                     arm_btn = gr.Button("Arm Visitor (Semi-Auto)")
-                    start_rec_btn = gr.Button("Force Start / Start Recording", variant="primary")
-                    stop_rec_btn = gr.Button("Force Stop / Stop Recording", variant="stop")
+                    start_rec_btn = gr.Button("Start", variant="primary")
+                    stop_rec_btn = gr.Button("Stop & Analyse", variant="stop")
+                    reset_booth_btn = gr.Button("Reset")
                     discard_btn = gr.Button("Discard Attempt")
 
                 operator_status = gr.Textbox(
                     label="Operator Status & Warnings",
-                    value="Ready. Enter the camera source and click Test Camera & Grab Frame.",
+                    value="Ready. Enter the camera source and click Connect / Test Camera.",
                     interactive=False,
                     lines=3,
                 )
@@ -596,8 +711,12 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                     value="Calibrate length",
                     label="Click mode",
                 )
+                live_preview_chk = gr.Checkbox(
+                    label="Live Camera + Pose Skeleton Preview (uncheck to freeze frame for clicking)",
+                    value=True,
+                )
                 cal_image = gr.Image(
-                    label="Gridded Camera Frame (click person, ball, Goalpost 1, Goalpost 2, or reference points)",
+                    label="Live Camera Frame with Pose Skeleton & Overlays (click ball, person, goalposts, or calibration points)",
                     interactive=False,
                 )
                 with gr.Accordion("2-Goalpost Calibration (Post 1 & Post 2)", open=True):
@@ -664,7 +783,7 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                 with gr.Row():
                     analyse_btn = gr.Button("Analyse Penalty Kick", variant="primary")
                     retake_btn = gr.Button("Confirm Retake (Let's Try Again)", variant="stop", visible=False)
-                    reset_btn = gr.Button("Next Person (Keep Session Calibration)")
+                    reset_btn = gr.Button("Next Visitor")
 
                 snapshots_gallery = gr.Gallery(
                     label="Key Kick Snapshots (Launch · Peak Speed · Window End)",
@@ -692,7 +811,30 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
             goal_cal,
             person_seed: Optional[PersonSeed],
         ):
-            src = parse_camera_source(raw_src)
+            if RECORDER.is_recording:
+                return (
+                    gr.update(),
+                    gr.update(),
+                    points,
+                    "Recording is currently active. Click Stop & Analyse or Reset before switching camera sources.",
+                    gr.update(),
+                    gr.update(visible=False),
+                )
+            LIVE_BUFFER.stop()
+            if LIVE_POSE_WORKER is not None:
+                LIVE_POSE_WORKER.clear_latest_pose()
+            cleaned = str(raw_src or "").strip()
+            if not cleaned:
+                err_msg = "Camera source is empty. Enter an index (0, 1, 2) or a stream URL."
+                return (
+                    None,
+                    None,
+                    points,
+                    err_msg,
+                    "Camera not opened.",
+                    gr.update(value=f"**Camera Error:** {err_msg}", visible=True),
+                )
+            src = parse_camera_source(cleaned)
             res = test_camera_source(
                 src,
                 width=CONFIG.record_width,
@@ -704,16 +846,27 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                 min_recommended_fps=CONFIG.min_recommended_fps,
             )
             if not res["ok"]:
+                err_text = f"{res['error']}. Check the index/URL, USB cable, or phone stream app, then try again."
                 return (
                     None,
                     None,
                     points,
-                    f"{res['error']}. Check the cable / phone app and the camera source, then try again.",
+                    err_text,
                     "Camera not opened.",
+                    gr.update(value=f"**Camera Error:** {err_text}", visible=True),
                 )
             LIVE_BUFFER.start(src)
             frame = res["preview_frame_rgb"]
-            shown = _render_gridded_frame(frame, seed, points, goal_pts, goal_cal, person_seed)
+            frame_bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+            _, shown, _ = _render_live_frame_with_overlays(
+                frame_bgr,
+                seed,
+                points,
+                goal_pts,
+                goal_cal,
+                person_seed,
+                submit_pose=True,
+            )
             fps_val = res["reported_fps"]
             warn = (
                 f" WARNING: Actual FPS ({fps_val:.1f}) is below {CONFIG.min_recommended_fps:.0f} FPS — "
@@ -725,7 +878,7 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                 f"Camera active ({res['width']}x{res['height']}, actual reported FPS: {fps_val:.1f}). "
                 f"Configure session calibration or select Ball.{warn}{_disk_warning_suffix()}"
             )
-            return frame, shown, points, msg, res.get("camera_settings_summary", "")
+            return frame, shown, points, msg, res.get("camera_settings_summary", ""), gr.update(value="", visible=False)
 
         def on_start_recording(
             raw_src: str,
@@ -917,12 +1070,16 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                 "post2": list((goal_posts or {}).get("post2") or []),
             }
             if base_img is None:
+                live_bgr = LIVE_BUFFER.get_latest_bgr()
+                if live_bgr is not None:
+                    base_img = cv2.cvtColor(live_bgr, cv2.COLOR_BGR2RGB)
+            if base_img is None:
                 return (
                     gr.update(),
                     points,
                     seed,
                     person_seed,
-                    "Grab a camera frame first (Test Camera & Grab Frame).",
+                    "Grab a camera frame first (Connect / Test Camera).",
                     gr.update(),
                     posts_copy,
                     goal_cal,
@@ -1299,7 +1456,6 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
             except Exception as exc:
                 return [], f"Analysis failed: {exc}", {}, f"Analysis failed: {exc}", gr.update(visible=False), STATE_ERROR, f"**Booth State:** `{STATE_ERROR}`"
 
-<<<<<<< HEAD
             gallery_items, md, data, status_msg, show_retake = _format_report_outputs(report)
             return (
                 gallery_items,
@@ -1309,102 +1465,6 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                 gr.update(visible=show_retake),
                 STATE_RESULT,
                 f"**Booth State:** `{STATE_RESULT}`",
-=======
-            data = report.to_display_dict()
-            sc = data["scorecard"]
-            bm = data["ball_metrics"]
-            pm = data["pose_metrics_2d"]
-            timings = data["stage_timings_sec"]
-
-            def _fmt_score(val) -> str:
-                if sc["low_confidence"]:
-                    return "Low confidence"
-                return f"{val} / 100" if val is not None else "N/A"
-
-            if bm["peak_speed_km_h"] is not None:
-                scale_note = f" *({bm['speed_scale_label']})*"
-                low_tag = " **[LOW CONFIDENCE: <5 flight frames]**" if bm["peak_speed_flagged_low_conf"] else ""
-                ball_speed_line = (
-                    f"**{bm['peak_speed_km_h']} km/h** ({bm['peak_speed_m_s']} m/s · {bm['peak_speed_px_s']} px/s)"
-                    f"{scale_note}{low_tag}"
-                )
-            elif bm["peak_speed_px_s"] is not None:
-                ball_speed_line = f"**{bm['peak_speed_px_s']} px/s** *(no metric scale)*"
-            else:
-                ball_speed_line = "Not detected"
-
-            if pm["impact_foot_peak_speed_km_h"] is not None:
-                foot_speed_line = (
-                    f"{pm['impact_foot_peak_speed_km_h']} km/h ({pm['impact_foot_peak_speed_px_s']} px/s)"
-                )
-            elif pm["impact_foot_peak_speed_px_s"] is not None:
-                foot_speed_line = f"{pm['impact_foot_peak_speed_px_s']} px/s"
-            else:
-                foot_speed_line = "N/A"
-
-            if pm["impact_foot_angle_deg"] is not None:
-                foot_angle_line = f"**{pm['impact_foot_angle_deg']} deg** *(0 deg = horizontal, 90 deg = pointing down)*"
-            else:
-                foot_angle_line = "Unavailable at launch frame"
-
-            stage_str = " · ".join(f"{k.replace('_sec', '')}: {v}s" for k, v in timings.items())
-            gd = data.get("goal_detection", {})
-            gd_status = gd.get("status", "NOT_CALIBRATED")
-            if gd_status == "NOT_CALIBRATED":
-                goal_md_block = "**Goal Detection:** *Goalposts not calibrated* (select Goalpost 1 and Goalpost 2 to enable)."
-            else:
-                spot_part = f" — **{gd.get('spot_label')}**" if gd.get("spot_label") else ""
-                lim_list = gd.get("limitations") or []
-                lim_text = f"  \n  *Limitations:* {' '.join(lim_list)}" if lim_list else ""
-                goal_md_block = (
-                    f"**Goal Detection:** **{gd_status}**{spot_part} "
-                    f"(Confidence: `{gd.get('confidence', 'N/A')}`) — {gd.get('reason', '')}{lim_text}"
-                )
-
-            if sc.get("kick_again"):
-                kick_again_reason = sc.get("kick_again_reason") or (
-                    "Result could not be confirmed (ball path unclear). Please kick again."
-                )
-                score_header_block = (
-                    "### Kick again: we couldn't confirm whether that was a goal.\n"
-                    f"*{kick_again_reason}*  \n"
-                )
-            else:
-                miss_penalty_line = ""
-                if (
-                    sc.get("miss_penalty_applied")
-                    and not sc["low_confidence"]
-                    and sc.get("raw_overall_score") is not None
-                ):
-                    miss_penalty_line = (
-                        f"*Missed goal: score reduced (kick quality was {sc['raw_overall_score']} / 100)*  \n"
-                    )
-                score_header_block = (
-                    f"### Prototype Performance Index: **{_fmt_score(sc['overall_prototype_index'])}**\n"
-                    f"{miss_penalty_line}"
-                )
-
-            md = (
-                f"{score_header_block}"
-                f"- **Form:** {_fmt_score(sc['form_score'])}\n"
-                f"- **Technique:** {_fmt_score(sc['technique_score'])}\n"
-                f"- **Power:** {_fmt_score(sc['power_score'])}\n\n"
-                f"{goal_md_block}\n\n"
-                f"**Peak Ball Speed (smoothed launch):** {ball_speed_line}  \n"
-                f"**Impact Foot Angle (at launch):** {foot_angle_line}  \n"
-                f"> *{IMPACT_FOOT_ANGLE_NOTE}*\n\n"
-                f"**Tracking Quality:** Confidence `{bm['tracking_confidence']}` · "
-                f"In-flight frames: `{bm['in_flight_frames']}` · Longest gap: `{bm['longest_flight_gap']}` frames · "
-                f"Camera shake/lighting frames: `{bm['shake_frame_count']}`  \n"
-                f"**Mean Torso Lean (2D kick sub-window):** {pm['mean_torso_inclination_deg']} deg  \n"
-                f"**Impact Knee Min / Max:** {pm['impact_knee_min_deg']} deg / {pm['impact_knee_max_deg']} deg  \n"
-                f"**Plant Knee Mean:** {pm['plant_knee_mean_deg']} deg  \n"
-                f"**Impact-Leg Ankle Peak Speed (smoothed):** {foot_speed_line}  \n"
-                f"**Kick Window Analysed:** frames `{data['kick_window_frames'][0]}`–`{data['kick_window_frames'][1]}` "
-                f"(out of {report.total_video_frames})  \n"
-                f"**Stage Timings:** {stage_str}\n\n"
-                f"*{sc['disclaimer']}*"
->>>>>>> 326aeaa282e25745b76babccd2c71a05ca2f62a1
             )
 
         def on_next_person(
@@ -1417,7 +1477,15 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
             """Reset individual attempt results while keeping session-level calibration (and ball seed if unchanged)."""
             AUTO_MONITOR.reset_start_state()
             AUTO_MONITOR.reset_stop_state()
-            shown = _render_gridded_frame(base_img, seed, points, goal_posts, goal_cal, None)
+            if LIVE_POSE_WORKER is not None:
+                LIVE_POSE_WORKER.clear_latest_pose()
+            live_bgr = LIVE_BUFFER.get_latest_bgr()
+            if live_bgr is not None:
+                base_img, shown, _ = _render_live_frame_with_overlays(
+                    live_bgr, seed, points, goal_posts, goal_cal, None, submit_pose=False
+                )
+            else:
+                shown = _render_gridded_frame(base_img, seed, points, goal_posts, goal_cal, None)
             return (
                 None,
                 None,
@@ -1512,12 +1580,67 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
             LIVE_BUFFER.start(parse_camera_source(raw_src))
             AUTO_MONITOR.reset_start_state()
             AUTO_MONITOR.reset_stop_state()
+            if LIVE_POSE_WORKER is not None:
+                LIVE_POSE_WORKER.clear_latest_pose()
             return (
                 STATE_WAITING,
                 f"**Booth State:** `{STATE_WAITING}`",
                 gr.update(visible=False),
                 "Recovered from error — session calibration and visitor log retained.",
             )
+
+        def on_reset_booth(
+            raw_src: str,
+            base_img,
+            points: List[Tuple[float, float]],
+            goal_posts: Optional[Dict[str, List[Tuple[float, float]]]],
+            goal_cal: Optional[GoalCalibrationData],
+            seed: Optional[BallSeed],
+            person_seed: Optional[PersonSeed],
+        ):
+            """Reset active recording / transient attempt state back to WAITING while keeping session calibration."""
+            try:
+                if RECORDER.is_recording:
+                    RECORDER.stop()
+            except Exception:
+                pass
+            cleaned = str(raw_src or "").strip()
+            if cleaned:
+                LIVE_BUFFER.start(parse_camera_source(cleaned))
+            AUTO_MONITOR.reset_start_state()
+            AUTO_MONITOR.reset_stop_state()
+            if LIVE_POSE_WORKER is not None:
+                LIVE_POSE_WORKER.clear_latest_pose()
+            live_bgr = LIVE_BUFFER.get_latest_bgr()
+            if live_bgr is not None:
+                base_out, shown, _ = _render_live_frame_with_overlays(
+                    live_bgr, seed, points, goal_posts, goal_cal, person_seed, submit_pose=False
+                )
+            else:
+                base_out = base_img
+                shown = _render_gridded_frame(base_img, seed, points, goal_posts, goal_cal, person_seed)
+            return (
+                None,
+                None,
+                {"measured_fps": None, "dropped_frames": 0},
+                [],
+                "No kick analysed yet.",
+                {},
+                base_out if base_out is not None else gr.update(),
+                shown if shown is not None else gr.update(),
+                "Booth reset — ready for kick.",
+                gr.update(visible=False),
+                gr.update(visible=False),
+                STATE_WAITING,
+                f"**Booth State:** `{STATE_WAITING}`",
+            )
+
+        def on_page_load(raw_src: str):
+            """Start non-blocking live camera stream on page open so live feed & pose appear right away."""
+            cleaned = str(raw_src or "").strip()
+            if cleaned and not RECORDER.is_recording and not LIVE_BUFFER.is_alive:
+                LIVE_BUFFER.start(parse_camera_source(cleaned))
+            return f"**Pose Model:** {POSE_STATUS_MESSAGE}"
 
         def on_tick(
             raw_src: str,
@@ -1537,9 +1660,17 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
             rec_video,
             rec_ts,
             rec_stats,
+            live_preview_enabled: bool,
         ):
             try:
                 live_bgr = LIVE_BUFFER.get_latest_bgr()
+                rec_preview_bgr = None
+                if booth_state == STATE_RECORDING and RECORDER.is_recording:
+                    rec_rgb = RECORDER.get_latest_preview_rgb()
+                    if rec_rgb is not None:
+                        rec_preview_bgr = cv2.cvtColor(rec_rgb, cv2.COLOR_RGB2BGR)
+
+                active_bgr = rec_preview_bgr if rec_preview_bgr is not None else live_bgr
                 shift_res = last_shift
 
                 # Phase 5: Re-run camera-shift check automatically after a camera reconnect
@@ -1563,6 +1694,37 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                 retake_up = gr.update()
                 base_up = gr.update()
                 img_up = gr.update()
+                cam_err_up = gr.update()
+
+                if RECORDER.is_recording:
+                    cam_err_up = gr.update(value="", visible=False)
+                elif LIVE_BUFFER.is_alive:
+                    cam_err_up = gr.update(value="", visible=False)
+                elif LIVE_BUFFER.last_error:
+                    cam_err_up = gr.update(
+                        value=(
+                            f"**Camera Error:** `{LIVE_BUFFER.last_error}` for source `{raw_src}`. "
+                            "Check the camera index (0/1/2), USB cable, or phone stream URL and click Connect / Test Camera."
+                        ),
+                        visible=True,
+                    )
+
+                # Decoupled live YOLOv8n-pose + live feed rendering (only during active/idle live states to save i3 CPU)
+                live_pose_detected = False
+                if active_bgr is not None and booth_state in (STATE_WAITING, STATE_ARMED, STATE_RECORDING):
+                    raw_rgb, annotated_live, live_pose_detected = _render_live_frame_with_overlays(
+                        active_bgr,
+                        seed,
+                        points,
+                        goal_pts,
+                        goal_cal,
+                        person_seed,
+                        submit_pose=True,
+                    )
+                    if live_preview_enabled and booth_state in (STATE_WAITING, STATE_ARMED, STATE_RECORDING):
+                        img_up = annotated_live
+                        if booth_state != STATE_RECORDING and raw_rgb is not None:
+                            base_up = raw_rgb
 
                 # Check background analysis completion
                 rep, err = ANALYSIS_QUEUE.pop_result()
@@ -1578,9 +1740,15 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                 if session_active and seed is not None and live_bgr is not None and booth_state in (STATE_WAITING, STATE_ARMED):
                     is_armed = (op_mode == MODE_AUTO) or (op_mode == MODE_SEMI_AUTO and booth_state == STATE_ARMED)
                     blocked = shift_res is not None and shift_res.arming_blocked
-                    dec = AUTO_MONITOR.step_auto_start(live_bgr, seed, armed=(is_armed and not blocked))
+                    kicker_override = True if live_pose_detected else None
+                    dec = AUTO_MONITOR.step_auto_start(
+                        live_bgr,
+                        seed,
+                        armed=(is_armed and not blocked),
+                        kicker_override=kicker_override,
+                    )
                     ball_on_spot = dec.ball_on_spot
-                    kicker_detected = dec.kicker_detected
+                    kicker_detected = bool(dec.kicker_detected or live_pose_detected)
                     if dec.should_start and not RECORDER.is_recording:
                         preroll = LIVE_BUFFER.pause_for_recording()
                         RECORDER.start(parse_camera_source(raw_src), preroll_frames=preroll)
@@ -1630,7 +1798,7 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                     fps=RECORDER.last_reported_fps if RECORDER.is_recording else LIVE_BUFFER.live_fps,
                     shift_result=shift_res,
                     ball_on_spot=ball_on_spot,
-                    kicker_detected=kicker_detected,
+                    kicker_detected=bool(kicker_detected or live_pose_detected),
                     operator_mode=op_mode,
                     queue_size=ANALYSIS_QUEUE.queue_size,
                     output_dir=CONFIG.output_dir,
@@ -1656,6 +1824,7 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                     json_up,
                     retake_up,
                     status_update,
+                    cam_err_up,
                 )
             except Exception as exc:
                 return (
@@ -1677,6 +1846,7 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                     gr.update(),
                     gr.update(),
                     f"Unexpected error: {exc}",
+                    gr.update(),
                 )
 
         scan_cam_btn.click(on_scan_cameras, outputs=[operator_status])
@@ -1690,7 +1860,33 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                 goal_calibration_state,
                 person_seed_state,
             ],
-            outputs=[cal_base_image_state, cal_image, cal_points_state, operator_status, camera_settings_box],
+            outputs=[
+                cal_base_image_state,
+                cal_image,
+                cal_points_state,
+                operator_status,
+                camera_settings_box,
+                camera_error_md,
+            ],
+        )
+        camera_source_input.submit(
+            on_test_camera,
+            inputs=[
+                camera_source_input,
+                cal_points_state,
+                ball_seed_state,
+                goal_posts_state,
+                goal_calibration_state,
+                person_seed_state,
+            ],
+            outputs=[
+                cal_base_image_state,
+                cal_image,
+                cal_points_state,
+                operator_status,
+                camera_settings_box,
+                camera_error_md,
+            ],
         )
         start_rec_btn.click(
             on_start_recording,
@@ -1991,6 +2187,33 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                 booth_state_md,
             ],
         )
+        reset_booth_btn.click(
+            on_reset_booth,
+            inputs=[
+                camera_source_input,
+                cal_base_image_state,
+                cal_points_state,
+                goal_posts_state,
+                goal_calibration_state,
+                ball_seed_state,
+                person_seed_state,
+            ],
+            outputs=[
+                recorded_video_state,
+                timestamps_path_state,
+                last_rec_stats_state,
+                snapshots_gallery,
+                scorecard_md,
+                raw_json_out,
+                cal_base_image_state,
+                cal_image,
+                operator_status,
+                retake_btn,
+                reset_error_btn,
+                booth_state_val,
+                booth_state_md,
+            ],
+        )
         reset_btn.click(
             on_next_person,
             inputs=[
@@ -2016,6 +2239,12 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
             ],
         )
 
+        demo.load(
+            on_page_load,
+            inputs=[camera_source_input],
+            outputs=[pose_status_md],
+        )
+
         poll_timer = gr.Timer(0.25)
         poll_timer.tick(
             on_tick,
@@ -2037,6 +2266,7 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                 recorded_video_state,
                 timestamps_path_state,
                 last_rec_stats_state,
+                live_preview_chk,
             ],
             outputs=[
                 health_strip_html,
@@ -2057,6 +2287,7 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
                 raw_json_out,
                 retake_btn,
                 operator_status,
+                camera_error_md,
             ],
         )
 
@@ -2064,21 +2295,22 @@ def build_gradio_app(preflight_md: str = "") -> gr.Blocks:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Football Penalty Kick Analyser (Gradio Live Booth)")
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Start the local server without auto-opening a browser tab.",
+    )
+    cli_args = parser.parse_args()
+
     startup_report = run_preflight_checks(CONFIG, check_camera=True)
     print_preflight_report(startup_report)
     if CONFIG.prewarm_pose_on_startup:
-        try:
-            PREWARMED_POSE = PoseAnalyser(
-                model_path=CONFIG.pose_model_path,
-                conf_threshold=CONFIG.keypoint_conf_threshold,
-                imgsz=CONFIG.pose_imgsz,
-                device=CONFIG.device,
-            )
-            dummy = np.zeros((320, 320, 3), dtype=np.uint8)
-            PREWARMED_POSE.detect_frame(dummy, 0, 0.0)
-            print("Pre-warmed YOLOv8n-Pose model successfully.")
-        except Exception as exc:
-            print(f"Pose model pre-warm skipped: {exc}")
-            PREWARMED_POSE = None
+        print(initialize_pose_once())
     app = build_gradio_app(preflight_md=format_preflight_markdown(startup_report))
-    app.launch(server_name="127.0.0.1", server_port=7860, inbrowser=True)
+    try:
+        app.launch(server_name="127.0.0.1", server_port=7860, inbrowser=(not cli_args.no_browser))
+    finally:
+        LIVE_BUFFER.stop()
+        if LIVE_POSE_WORKER is not None:
+            LIVE_POSE_WORKER.stop()

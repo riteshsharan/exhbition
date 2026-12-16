@@ -42,6 +42,7 @@ from pose_analyser import (
     PoseAnalysisSummary,
     PoseAnalyser,
     PoseFrameMetrics,
+    get_shared_pose_analyser,
     summarise_pose_sequence,
 )
 from scoring import PerformanceScorecard, apply_miss_penalty, compute_performance_scorecard
@@ -634,46 +635,56 @@ def analyse_penalty_video(
     # ------------------------------------------------------------------
     _report(0.32, f"Stage 2/4: Running YOLOv8n-Pose on kick window (frames {win_start}-{win_end})...")
     t_pose_start = time.perf_counter()
-    owns_pose_analyser = prewarmed_pose_analyser is None
+    pose_analyser: Optional[PoseAnalyser] = None
     if prewarmed_pose_analyser is not None:
-        pose_analyser = prewarmed_pose_analyser
-        pose_analyser.conf_threshold = config.keypoint_conf_threshold
-        pose_analyser.imgsz = config.pose_imgsz
-        pose_analyser.device = config.device
-    else:
         pose_analyser = PoseAnalyser(
             model_path=config.pose_model_path,
             conf_threshold=config.keypoint_conf_threshold,
             imgsz=config.pose_imgsz,
             device=config.device,
+            model=prewarmed_pose_analyser.model,
         )
+    else:
+        try:
+            pose_analyser = get_shared_pose_analyser(
+                model_path=config.pose_model_path,
+                conf_threshold=config.keypoint_conf_threshold,
+                imgsz=config.pose_imgsz,
+                device=config.device,
+            )
+        except Exception as exc:
+            _report(0.75, f"Stage 2/4: Pose unavailable ({exc}); keeping ball & goal tracking active.")
+            pose_analyser = None
+
     raw_pose_frames: List[PoseFrameMetrics] = []
     pose_done = 0
     scaled_person_xy = person_seed.scaled_xy(width, height) if person_seed is not None else None
-    for idx, t_sec, frame, _, _, _ in _iter_video_frames(
-        video_path,
-        timestamps_sec,
-        frame_stride=config.frame_stride,
-        start_frame=win_start,
-        end_frame=win_end,
-    ):
-        pf = pose_analyser.detect_frame(
-            frame,
-            idx,
-            t_sec,
-            ball_seed_xy=tracker.lock_pos,
-            person_seed_xy=scaled_person_xy,
-        )
-        if pf is not None:
-            raw_pose_frames.append(pf)
-        pose_done += 1
-        if pose_done % 4 == 0:
-            frac = 0.32 + 0.48 * min(1.0, pose_done / float(max(1, window_len // max(1, config.frame_stride))))
-            _report(frac, f"Stage 2/4: YOLOv8n-Pose ({pose_done}/{window_len} window frames)...")
+    if pose_analyser is not None:
+        for idx, t_sec, frame, _, _, _ in _iter_video_frames(
+            video_path,
+            timestamps_sec,
+            frame_stride=config.frame_stride,
+            start_frame=win_start,
+            end_frame=win_end,
+        ):
+            try:
+                pf = pose_analyser.detect_frame(
+                    frame,
+                    idx,
+                    t_sec,
+                    ball_seed_xy=tracker.lock_pos,
+                    person_seed_xy=scaled_person_xy,
+                )
+            except Exception:
+                pf = None
+            if pf is not None:
+                raw_pose_frames.append(pf)
+            pose_done += 1
+            if pose_done % 4 == 0:
+                frac = 0.32 + 0.48 * min(1.0, pose_done / float(max(1, window_len // max(1, config.frame_stride))))
+                _report(frac, f"Stage 2/4: YOLOv8n-Pose ({pose_done}/{window_len} window frames)...")
 
-    if owns_pose_analyser:
-        del pose_analyser
-        gc.collect()
+    gc.collect()
     stage_timings["pose_estimation_sec"] = round(time.perf_counter() - t_pose_start, 2)
 
     # ------------------------------------------------------------------
@@ -745,7 +756,8 @@ def analyse_penalty_video(
         ball_seed_frame_size=ball_seed.frame_size,
         ball_diameter_m=config.ball_diameter_m,
     )
-<<<<<<< HEAD
+    scorecard = apply_miss_penalty(scorecard, goal_detection, config)
+
     # Post-kick camera-shift check (goal line remains frozen during kick)
     post_kick_shift: Optional[ShiftCheckResult] = None
     if shift_reference is not None and last_frame_bgr is not None:
@@ -769,10 +781,6 @@ def analyse_penalty_video(
     )
     if not validity_gate.passed and log_faults:
         append_fault_log(out_dir, validity_gate, video_path=video_path)
-
-=======
-    scorecard = apply_miss_penalty(scorecard, goal_detection, config)
->>>>>>> 326aeaa282e25745b76babccd2c71a05ca2f62a1
     stage_timings["scoring_sec"] = round(time.perf_counter() - t_score_start, 2)
 
     # ------------------------------------------------------------------

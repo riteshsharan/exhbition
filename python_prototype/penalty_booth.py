@@ -2159,11 +2159,8 @@ class KickStateMachine:
         self._kick_start = None
         self._kick_speeds_px_s = []
         self._kick_trail = []
-<<<<<<< HEAD
         self._last_real_pt = None
-=======
         self._kick_pose = None
->>>>>>> 0f486c76651b426fd2f4d07e2b339f8f488a3119
         self.result_record = None
         self._result_base_frame = None
         if self.goal_detector is None:
