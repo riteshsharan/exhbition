@@ -2,12 +2,13 @@
 Football Penalty-Kick Exhibition Booth (Single Side Camera, CPU-Only)
 =====================================================================
 Complete single-file OpenCV + NumPy program for a football (soccer) penalty-kick
-exhibition booth using ONE stationary camera mounted near the goal looking across
-the goal line (the goal segment A-B between the two posts acts as the x = 0 axis).
+exhibition booth using ONE stationary camera behind the kicker and facing the goal.
+The measured post centre-lines, goal width, camera intrinsics, and ball size define
+the metric goal plane; no booth layout dimensions are assumed.
 
 Key features:
-- Click left post, then right post (at the same height); --goal-width sets the
-  real distance in metres between the two posts.
+- Drag a box around each post; --goal-width sets their measured real separation.
+- Calibrated camera intrinsics and apparent ball radius recover the 3D crossing.
 - Visitor-facing outcomes are GOAL, WIDE, and MISS (indoor/tent setup, no crossbar).
 - Click or drag-box the ball; downscaled CSRT + colour-verified + motion/colour
   flight-corridor tracking follows fast kicks (60+ km/h) at 30-60 FPS on CPU.
@@ -40,7 +41,7 @@ import traceback
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Deque, List, NamedTuple, Optional, Tuple, Union
+from typing import Any, Deque, Dict, List, NamedTuple, Optional, Tuple, Union
 
 try:
     import cv2
@@ -114,12 +115,15 @@ CONFIG = {
     "KICK_TIMEOUT_SEC": 4.0,           # No crossing within 4.0 s -> MISS
 
     # --- Goal-Line Geometry & Crossing Detection ---
-    "DEFAULT_GOAL_WIDTH_M": 2.0,       # Real distance in metres between the two posts (--goal-width)
     "GOAL_LEFT_CORNER_MAX_T": 0.30,    # Crossing t <= 0.30 -> Left corner
     "GOAL_RIGHT_CORNER_MIN_T": 0.70,   # Crossing t >= 0.70 -> Right corner
     "POST_MIN_BOX_PX": 8,              # Minimum drag-box width/height (px) for each post/cone
-    "GOAL_LINE_AREA_HEIGHT_FRAC": 0.25,# Proximity to goal plane (in gap heights) treated as WIDE on timeout
-    "NET_OCCLUSION_HEIGHT_FRAC": 0.25, # Ball lost approaching gap (in gap heights) -> probable GOAL
+    "GOAL_LINE_AREA_HEIGHT_FRAC": 0.25,# Legacy image-mode timeout proximity; not used by calibrated verdicts
+    "NET_OCCLUSION_HEIGHT_FRAC": 0.25, # Legacy image-mode occlusion proximity
+    "MIN_GOAL_PLANE_DEPTH_M": 0.05,    # Clamp noisy radius-based depth estimates in front of camera
+    "MAX_GOAL_PLANE_DEPTH_M": 1000.0,
+    "POST_BOX_EDGE_TOLERANCE_FRAC": 0.08,  # Maximum orthogonality residual accepted by the plane fit
+    "PLANE_CROSSING_EPSILON_M": 1e-5,
 
     # --- Simple 0-100 Score Weights & Thresholds (tune freely) ---
     # 1) Outcome sub-score (0..100)
@@ -1193,7 +1197,11 @@ class BallTracker:
         sh, sw = small.shape[:2]
         r_p = max(4, patch_radius)
         patch_bgr = small[max(0, cy_s - r_p) : min(sh, cy_s + r_p + 1), max(0, cx_s - r_p) : min(sw, cx_s + r_p + 1)]
+        if patch_bgr.size == 0:
+            raise ValueError("Selected ball colour patch is empty; click inside the camera frame.")
         roi_hsv = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2HSV)
+        if roi_hsv.size == 0:
+            raise ValueError("Selected ball colour patch is empty; click inside the camera frame.")
 
         # Circular mean hue handles red balls right across the 0/179 wrap boundary
         h_vals = roi_hsv[:, :, 0].astype(np.float32) * (2.0 * math.pi / 180.0)
@@ -1494,13 +1502,71 @@ def segment_intersects_rect(
     return False, None, None
 
 
+def _solve_linear_system(matrix: List[List[float]], values: List[float]) -> List[float]:
+    """Solve a small dense system with pivoting; used for four-point homographies."""
+    rows = [list(row) + [float(value)] for row, value in zip(matrix, values)]
+    size = len(rows)
+    for col in range(size):
+        pivot = max(range(col, size), key=lambda row: abs(rows[row][col]))
+        if abs(rows[pivot][col]) < 1e-12:
+            raise ValueError("Post boxes do not define a usable goal-plane homography.")
+        rows[col], rows[pivot] = rows[pivot], rows[col]
+        scale = rows[col][col]
+        rows[col] = [value / scale for value in rows[col]]
+        for row in range(size):
+            if row == col:
+                continue
+            factor = rows[row][col]
+            rows[row] = [
+                rows[row][idx] - factor * rows[col][idx]
+                for idx in range(size + 1)
+            ]
+    return [rows[row][-1] for row in range(size)]
+
+
+def _homography_from_four_points(
+    source: List[Tuple[float, float]],
+    target: List[Tuple[float, float]],
+) -> Tuple[Tuple[float, ...], ...]:
+    rows: List[List[float]] = []
+    values: List[float] = []
+    for (x, y), (u, v) in zip(source, target):
+        rows.extend([
+            [x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y],
+            [0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y],
+        ])
+        values.extend((u, v))
+    h = _solve_linear_system(rows, values)
+    return (
+        (h[0], h[1], h[2]),
+        (h[3], h[4], h[5]),
+        (h[6], h[7], 1.0),
+    )
+
+
+def _dot3(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _norm3(a: Tuple[float, float, float]) -> float:
+    return math.sqrt(_dot3(a, a))
+
+
+def _cross3(
+    a: Tuple[float, float, float], b: Tuple[float, float, float]
+) -> Tuple[float, float, float]:
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
 class GoalLineDetector:
     """
-    Builds a 2D goal-gap quad from two operator-dragged post/cone boxes (sorted left/right
-    by image x). Quad spans the inner edges of the two boxes horizontally, and from the
-    higher box top to the lower box bottom vertically (no crossbar assumption).
-    Tests consecutive real ball segments P1->P2 against the gap quad, enforcing
-    kicker-to-goal direction so rebounds back out never count.
+    Fits a metric goal plane from the two post boxes, measured post separation, and
+    calibrated pinhole intrinsics. Ball depth comes from apparent radius. The explicit
+    legacy image mode exists only for the historical built-in 2D regression checks.
     """
 
     def __init__(
@@ -1508,12 +1574,32 @@ class GoalLineDetector:
         box1: Tuple[float, float, float, float],
         box2: Tuple[float, float, float, float],
         frame_size: Optional[Tuple[int, int]] = None,
-        goal_width_m: float = CONFIG["DEFAULT_GOAL_WIDTH_M"],
+        goal_width_m: Optional[float] = None,
+        camera_intrinsics: Optional[Tuple[float, float, float, float]] = None,
+        ball_diameter_m: Optional[float] = None,
+        layout: str = "auto",
+        legacy_image_mode: bool = False,
     ) -> None:
         fw = int(frame_size[0]) if frame_size is not None else int(CONFIG["CAMERA_WIDTH"])
         fh = int(frame_size[1]) if frame_size is not None else int(CONFIG["CAMERA_HEIGHT"])
         if fw <= 0 or fh <= 0:
             raise ValueError("Reference frame size must be positive.")
+        if goal_width_m is None or not math.isfinite(float(goal_width_m)) or float(goal_width_m) <= 0.0:
+            raise ValueError("--goal-width must be a finite value greater than zero.")
+        if ball_diameter_m is None and (
+            not legacy_image_mode or camera_intrinsics is not None
+        ):
+            raise ValueError("--ball-diameter-m is required for radius-based 3D depth estimation.")
+        if ball_diameter_m is not None and (
+            not math.isfinite(float(ball_diameter_m)) or float(ball_diameter_m) <= 0.0
+        ):
+            raise ValueError("--ball-diameter-m must be a finite value greater than zero.")
+        if layout not in ("auto", "behind", "reversed"):
+            raise ValueError("--layout must be auto, behind, or reversed.")
+        if camera_intrinsics is None and not legacy_image_mode:
+            raise ValueError(
+                "Calibrated camera intrinsics are required; do not infer 3D crossings from image positions alone."
+            )
 
         b1 = (float(box1[0]), float(box1[1]), float(box1[2]), float(box1[3]))
         b2 = (float(box2[0]), float(box2[1]), float(box2[2]), float(box2[3]))
@@ -1528,9 +1614,24 @@ class GoalLineDetector:
 
         self._norm_left = (left_px[0] / fw, left_px[1] / fh, left_px[2] / fw, left_px[3] / fh)
         self._norm_right = (right_px[0] / fw, right_px[1] / fh, right_px[2] / fw, right_px[3] / fh)
-        self.goal_width_m = max(0.1, float(goal_width_m))
+        self.goal_width_m = float(goal_width_m)
+        self.ball_radius_m = 0.5 * float(ball_diameter_m) if ball_diameter_m is not None else 0.0
+        self.layout = layout
+        self.legacy_image_mode = legacy_image_mode
+        self._intrinsics_norm: Optional[Tuple[float, float, float, float]] = None
+        self.fx = self.fy = self.cx = self.cy = 0.0
+        if camera_intrinsics is not None:
+            fx, fy, cx, cy = (float(value) for value in camera_intrinsics)
+            if not all(math.isfinite(value) for value in (fx, fy, cx, cy)) or fx <= 0.0 or fy <= 0.0:
+                raise ValueError("Camera intrinsics must be finite, with positive focal lengths.")
+            self._intrinsics_norm = (fx / fw, fy / fh, cx / fw, cy / fh)
         self.kicker_side_sign: float = 1.0
         self.last_debug_info: Optional[Dict[str, Any]] = None
+        self.goal_height_m = 0.0
+        self._plane_r1: Optional[Tuple[float, float, float]] = None
+        self._plane_r2: Optional[Tuple[float, float, float]] = None
+        self._plane_normal: Optional[Tuple[float, float, float]] = None
+        self._plane_translation: Optional[Tuple[float, float, float]] = None
 
         self._ref_frame_size: Tuple[int, int] = (0, 0)
         self._apply_frame_size(fw, fh)
@@ -1552,15 +1653,19 @@ class GoalLineDetector:
         self.left_box = (lx, ly, lw, lh)
         self.right_box = (rx, ry, rw, rh)
 
-        # Quad from INNER edges of the two boxes; top = higher top (min y), bottom = lower bottom (max y)
-        self.x_left = lx + lw
-        self.x_right = rx
+        # The calibrated path uses post centre-lines. The legacy, uncalibrated
+        # self-test path retains its former inner-edge image rectangle.
+        if self.legacy_image_mode:
+            self.x_left, self.x_right = lx + lw, rx
+        else:
+            self.x_left = lx + 0.5 * lw
+            self.x_right = rx + 0.5 * rw
         self.y_top = min(ly, ry)
         self.y_bottom = max(ly + lh, ry + rh)
 
-        self.gap_width_px = self.x_right - self.x_left
-        if self.gap_width_px < 10.0:
-            raise ValueError("Inner edges of post boxes must be at least 10 pixels apart.")
+        self.gap_width_px = abs(self.x_right - self.x_left)
+        if self.gap_width_px <= 1.0:
+            raise ValueError("Post boxes must have distinct horizontal centres.")
         self.gap_height_px = max(10.0, self.y_bottom - self.y_top)
 
         y_mid = 0.5 * (self.y_top + self.y_bottom)
@@ -1570,18 +1675,132 @@ class GoalLineDetector:
         self.ab_y = 0.0
         self.line_len_px = self.gap_width_px
         self.quad_points: Tuple[Tuple[float, float], ...] = (
-            (self.x_left, self.y_top),
-            (self.x_right, self.y_top),
-            (self.x_right, self.y_bottom),
-            (self.x_left, self.y_bottom),
+            (
+                (lx + lw, self.y_top) if self.legacy_image_mode
+                else (lx + 0.5 * lw, ly)
+            ),
+            (
+                (rx, self.y_top) if self.legacy_image_mode
+                else (rx + 0.5 * rw, ry)
+            ),
+            (
+                (rx, self.y_bottom) if self.legacy_image_mode
+                else (rx + 0.5 * rw, ry + rh)
+            ),
+            (
+                (lx + lw, self.y_bottom) if self.legacy_image_mode
+                else (lx + 0.5 * lw, ly + lh)
+            ),
         )
 
-        # Assumes ball flight roughly parallel to the goal line; deeper perspective correction is out of scope.
-        self.metres_per_pixel = self.goal_width_m / self.gap_width_px
+        speed_gap_px = self.gap_width_px
+        if not self.legacy_image_mode:
+            measured_inner_gap = rx - (lx + lw)
+            if measured_inner_gap > 1.0:
+                speed_gap_px = measured_inner_gap
+        self.metres_per_pixel = self.goal_width_m / speed_gap_px
+        if self._intrinsics_norm is not None:
+            self.fx, self.fy, self.cx, self.cy = (
+                self._intrinsics_norm[0] * fw,
+                self._intrinsics_norm[1] * fh,
+                self._intrinsics_norm[2] * fw,
+                self._intrinsics_norm[3] * fh,
+            )
+            self._fit_goal_plane(lx + 0.5 * lw, ly, lx + 0.5 * lw, ly + lh,
+                                 rx + 0.5 * rw, ry, rx + 0.5 * rw, ry + rh)
 
     def rescale_if_needed(self, frame_w: int, frame_h: int) -> None:
         if frame_w > 0 and frame_h > 0 and (frame_w, frame_h) != self._ref_frame_size:
-            self._apply_frame_size(frame_w, frame_h)
+            previous_size = self._ref_frame_size
+            previous_intrinsics = (self.fx, self.fy, self.cx, self.cy)
+            previous_geometry = (
+                self._plane_r1, self._plane_r2, self._plane_normal,
+                self._plane_translation, self.goal_height_m,
+            )
+            try:
+                self._apply_frame_size(frame_w, frame_h)
+            except (ValueError, ZeroDivisionError) as exc:
+                self._apply_frame_size(*previous_size)
+                self.fx, self.fy, self.cx, self.cy = previous_intrinsics
+                (
+                    self._plane_r1, self._plane_r2, self._plane_normal,
+                    self._plane_translation, self.goal_height_m,
+                ) = previous_geometry
+                print(f"[Warning] Frame rescale skipped; retaining prior goal calibration ({exc}).")
+
+    def _fit_goal_plane(
+        self,
+        lx_top_x: float, lx_top_y: float, lx_bottom_x: float, lx_bottom_y: float,
+        rx_top_x: float, rx_top_y: float, rx_bottom_x: float, rx_bottom_y: float,
+    ) -> None:
+        image_points = [
+            (lx_bottom_x, lx_bottom_y), (rx_bottom_x, rx_bottom_y),
+            (rx_top_x, rx_top_y), (lx_top_x, lx_top_y),
+        ]
+        plane_points = [(0.0, 0.0), (self.goal_width_m, 0.0), (self.goal_width_m, 1.0), (0.0, 1.0)]
+        h = _homography_from_four_points(plane_points, image_points)
+        # K^-1 H; its columns describe the two goal-plane axes and translation.
+        normalized: List[Tuple[float, float, float]] = []
+        for col in range(3):
+            image_h = (h[0][col], h[1][col], h[2][col])
+            normalized.append((
+                (image_h[0] - self.cx * image_h[2]) / self.fx,
+                (image_h[1] - self.cy * image_h[2]) / self.fy,
+                image_h[2],
+            ))
+        a, b, c = normalized
+        if c[2] < 0.0:
+            a, b, c = tuple(-v for v in a), tuple(-v for v in b), tuple(-v for v in c)
+        na, nb = _norm3(a), _norm3(b)
+        if na <= 1e-12 or nb <= 1e-12:
+            raise ValueError("Post boxes and camera intrinsics do not define a usable goal plane.")
+        r1 = tuple(v / na for v in a)
+        r2 = tuple(v / nb for v in b)
+        orthogonality = abs(_dot3(r1, r2))
+        if orthogonality > float(CONFIG["POST_BOX_EDGE_TOLERANCE_FRAC"]):
+            raise ValueError(
+                "Post boxes disagree with the calibrated camera geometry. Recheck the boxes and intrinsics."
+            )
+        normal = _cross3(r1, r2)
+        normal_norm = _norm3(normal)
+        if normal_norm <= 1e-12:
+            raise ValueError("Post boxes do not define two distinct goal-plane axes.")
+        normal = tuple(v / normal_norm for v in normal)
+        self.goal_height_m = nb / na
+        self._plane_r1 = r1
+        self._plane_r2 = r2
+        self._plane_normal = normal
+        self._plane_translation = tuple(v / na for v in c)
+
+    def _plane_coordinates(
+        self, pt: Tuple[float, float], radius_px: float
+    ) -> Optional[Tuple[float, float, float]]:
+        if not all(math.isfinite(float(v)) for v in (*pt, radius_px)) or radius_px <= 0.0:
+            return None
+        if self._plane_r1 is None or self._plane_r2 is None or self._plane_normal is None:
+            return None
+        observed_radius = max(
+            float(CONFIG["MIN_BALL_RADIUS_PX"]),
+            min(float(CONFIG["MAX_BALL_RADIUS_PX"]), float(radius_px)),
+        )
+        focal = math.sqrt(self.fx * self.fy)
+        depth = focal * self.ball_radius_m / observed_radius
+        depth = max(
+            float(CONFIG["MIN_GOAL_PLANE_DEPTH_M"]),
+            min(float(CONFIG["MAX_GOAL_PLANE_DEPTH_M"]), depth),
+        )
+        camera_point = (
+            (pt[0] - self.cx) * depth / self.fx,
+            (pt[1] - self.cy) * depth / self.fy,
+            depth,
+        )
+        assert self._plane_translation is not None
+        relative = tuple(camera_point[i] - self._plane_translation[i] for i in range(3))
+        return (
+            _dot3(relative, self._plane_r1),
+            _dot3(relative, self._plane_r2),
+            _dot3(relative, self._plane_normal),
+        )
 
     def point_in_quad(self, pt: Tuple[float, float]) -> bool:
         return (self.x_left <= pt[0] <= self.x_right) and (self.y_top <= pt[1] <= self.y_bottom)
@@ -1595,7 +1814,17 @@ class GoalLineDetector:
         """Normalized horizontal position u along gap (0.0 = left inner edge, 1.0 = right inner edge)."""
         return (pt[0] - self.x_left) / self.gap_width_px
 
-    def set_kicker_side_from_point(self, ball_start: Tuple[float, float]) -> None:
+    def set_kicker_side_from_point(
+        self, ball_start: Tuple[float, float], radius_px: float = 20.0
+    ) -> None:
+        if self._plane_normal is not None:
+            coords = self._plane_coordinates(ball_start, radius_px)
+            if coords is None or abs(coords[2]) <= float(CONFIG["PLANE_CROSSING_EPSILON_M"]):
+                raise ValueError(
+                    "Cannot infer the kicker side from this ball position; select the stationary ball farther from the goal plane."
+                )
+            self.kicker_side_sign = 1.0 if coords[2] > 0.0 else -1.0
+            return
         c = cross_2d(self.ab_x, self.ab_y, ball_start[0] - self.line_a[0], ball_start[1] - self.line_a[1])
         self.kicker_side_sign = 1.0 if c >= 0.0 else -1.0
 
@@ -1617,6 +1846,8 @@ class GoalLineDetector:
             "reason": reason,
             "entry_point": entry_pt,
             "u": u_val,
+            "layout": self.layout,
+            "goal_height_m": self.goal_height_m if self._plane_normal is not None else None,
         }
 
     def check_crossing(
@@ -1625,11 +1856,47 @@ class GoalLineDetector:
         p2: Tuple[float, float],
         radius_at_p2: float = 20.0,
         initial_radius: float = 20.0,
+        radius_at_p1: Optional[float] = None,
     ) -> Optional[CrossingResult]:
         """
         Test whether real ball segment P1->P2 enters the gap quad in the forward
         direction (kicker side -> toward goal), or crosses the goal plane wide/over.
         """
+        if not all(math.isfinite(float(v)) for v in (*p1, *p2, radius_at_p2, initial_radius)):
+            self._record_debug("MISS", "Non-finite ball coordinates ignored", None, None)
+            return None
+
+        if self._plane_normal is not None:
+            r1 = initial_radius if radius_at_p1 is None else radius_at_p1
+            plane1 = self._plane_coordinates(p1, r1)
+            plane2 = self._plane_coordinates(p2, radius_at_p2)
+            if plane1 is None or plane2 is None:
+                self._record_debug("MISS", "Invalid ball radius or plane projection", None, None)
+                return None
+            d1 = self.kicker_side_sign * plane1[2]
+            d2 = self.kicker_side_sign * plane2[2]
+            delta = d1 - d2
+            if d1 <= float(CONFIG["PLANE_CROSSING_EPSILON_M"]) or d2 > 0.0 or delta <= 1e-12:
+                return None
+            fraction = max(0.0, min(1.0, d1 / delta))
+            goal_x = plane1[0] + fraction * (plane2[0] - plane1[0])
+            goal_y = plane1[1] + fraction * (plane2[1] - plane1[1])
+            crossing_pt = (
+                p1[0] + fraction * (p2[0] - p1[0]),
+                p1[1] + fraction * (p2[1] - p1[1]),
+            )
+            u_val = goal_x / self.goal_width_m
+            if goal_y < 0.0 or goal_y > self.goal_height_m:
+                self._record_debug("OVER", "Crossed outside the vertical post span", crossing_pt, u_val)
+                return CrossingResult("OVER", crossing_pt, u_val, "Outside post height")
+            if 0.0 <= goal_x <= self.goal_width_m:
+                u_clamped = max(0.0, min(1.0, u_val))
+                label = self._describe_goal_spot(u_clamped, radius_at_p2, initial_radius)
+                self._record_debug("GOAL", f"Crossed goal plane ({label})", crossing_pt, u_clamped)
+                return CrossingResult("GOAL", crossing_pt, u_clamped, label)
+            self._record_debug("WIDE", "Crossed goal plane outside posts", crossing_pt, u_val)
+            return CrossingResult("WIDE", crossing_pt, u_val, "Wide of post")
+
         sd1 = self.signed_distance_from_line(p1)
         sd2 = self.signed_distance_from_line(p2)
         delta_sd = sd1 - sd2
@@ -1679,11 +1946,17 @@ class GoalLineDetector:
         initial_radius: float,
         timed_out: bool,
     ) -> Optional[CrossingResult]:
-        """
-        If ball disappears right while approaching the gap (net occlusion), or
-        times out right near the goal plane outside the posts, classify accordingly.
-        """
+        """Resolve timeout/occlusion without inventing calibrated plane crossings."""
         reals = [s for s in samples if not s.predicted]
+        reals = [
+            s for s in reals
+            if all(math.isfinite(float(v)) for v in (s.x, s.y, s.radius, s.timestamp))
+        ]
+        if self._plane_normal is not None:
+            if timed_out:
+                self._record_debug("MISS", "Timed out without a measured plane crossing", None, None)
+                return CrossingResult("MISS", None, None, "Off target")
+            return None
         if len(reals) >= 2:
             p_prev, p_last = reals[-2], reals[-1]
             sd_prev = self.signed_distance_from_line((p_prev.x, p_prev.y))
@@ -1703,18 +1976,6 @@ class GoalLineDetector:
                     return CrossingResult("GOAL", (px, py), uc, label)
 
         if timed_out:
-            area_dist = float(CONFIG["GOAL_LINE_AREA_HEIGHT_FRAC"]) * self.gap_height_px
-            if reals:
-                last_pt = (reals[-1].x, reals[-1].y)
-                sd_end = self.signed_distance_from_line(last_pt)
-                u_end = self.project_t(last_pt)
-                if abs(sd_end) <= area_dist:
-                    if last_pt[1] < self.y_top and 0.0 <= u_end <= 1.0:
-                        self._record_debug("OVER", "Timeout near plane above quad top", last_pt, u_end)
-                        return CrossingResult("OVER", last_pt, u_end, "Over the bar")
-                    if u_end < 0.0 or u_end > 1.0:
-                        self._record_debug("WIDE", "Timeout near plane outside posts", last_pt, u_end)
-                        return CrossingResult("WIDE", last_pt, u_end, "Wide of post")
             self._record_debug("MISS", "Timed out before reaching goal area", None, None)
             return CrossingResult("MISS", None, None, "Off target")
         return None
@@ -2117,8 +2378,18 @@ class KickStateMachine:
     STATE_TRACKING = "TRACKING"
     STATE_RESULT = "RESULT"
 
-    def __init__(self, goal_width_m: float, pose_worker: Optional[object] = None) -> None:
+    def __init__(
+        self,
+        goal_width_m: float,
+        pose_worker: Optional[object] = None,
+        camera_intrinsics: Optional[Tuple[float, float, float, float]] = None,
+        ball_diameter_m: Optional[float] = None,
+        layout: str = "auto",
+    ) -> None:
         self.goal_width_m = goal_width_m
+        self.camera_intrinsics = camera_intrinsics
+        self.ball_diameter_m = ball_diameter_m
+        self.layout = layout
         self.state = self.STATE_SETUP_GOAL
         self.post_boxes: List[Tuple[int, int, int, int]] = []
         self._post_drag_start: Optional[Tuple[int, int]] = None
@@ -2141,6 +2412,7 @@ class KickStateMachine:
         self._kick_speeds_px_s: List[float] = []
         self._kick_trail: List[Tuple[float, float]] = []
         self._last_real_pt: Optional[Tuple[float, float]] = None
+        self._last_real_radius: Optional[float] = None
         self._last_sample: Optional[BallSample] = None
         self.result_record: Optional[PenaltyRecord] = None
         self._result_base_frame: Optional["np.ndarray"] = None
@@ -2160,6 +2432,7 @@ class KickStateMachine:
         self._kick_speeds_px_s = []
         self._kick_trail = []
         self._last_real_pt = None
+        self._last_real_radius = None
         self._kick_pose = None
         self.result_record = None
         self._result_base_frame = None
@@ -2191,7 +2464,7 @@ class KickStateMachine:
         self._last_sample = self.ball_tracker.samples[-1] if self.ball_tracker.samples else None
         if self.goal_detector is not None and self.ball_tracker.samples:
             s0 = self.ball_tracker.samples[-1]
-            self.goal_detector.set_kicker_side_from_point((s0.x, s0.y))
+            self.goal_detector.set_kicker_side_from_point((s0.x, s0.y), s0.radius)
         if self.state == self.STATE_READY:
             self._kick_trigger.reset()
             self.status_hint = "Ball re-locked. Hold ball still for 1.0 s to arm..."
@@ -2244,12 +2517,20 @@ class KickStateMachine:
                             self.post_boxes[1],
                             frame_size=(fw, fh),
                             goal_width_m=self.goal_width_m,
+                            camera_intrinsics=self.camera_intrinsics,
+                            ball_diameter_m=self.ball_diameter_m,
+                            layout=self.layout,
                         )
                         self.state = self.STATE_SETUP_BALL
-                        self.status_hint = "Click on the ball (or drag a small box around it)"
-                    except ValueError:
+                        self.status_hint = (
+                            f"Goal plane calibrated ({self.layout} layout). "
+                            "Click the stationary ball; auto infers the approach side from its position and movement."
+                        )
+                    except ValueError as exc:
                         self.post_boxes.clear()
-                        self.status_hint = "Posts too close or overlapping. Drag a box around post/cone 1"
+                        self.goal_detector = None
+                        self.state = self.STATE_SETUP_GOAL
+                        self.status_hint = str(exc)
             return
 
         # Allow clicking/dragging ball during SETUP_BALL, or directly when ball is lost in READY
@@ -2274,15 +2555,25 @@ class KickStateMachine:
 
             self.ball_tracker.init(frame, x, y, timestamp, bbox=bbox)
             self._last_sample = self.ball_tracker.samples[-1] if self.ball_tracker.samples else None
+            side_error: Optional[str] = None
             if self.goal_detector is not None and self.ball_tracker.samples:
                 s0 = self.ball_tracker.samples[-1]
-                self.goal_detector.set_kicker_side_from_point((s0.x, s0.y))
+                try:
+                    self.goal_detector.set_kicker_side_from_point((s0.x, s0.y), s0.radius)
+                except ValueError as exc:
+                    side_error = str(exc)
 
+            if side_error is not None:
+                self.status_hint = side_error
+                return
             if self.state == self.STATE_READY:
                 self._kick_trigger.reset()
                 self.status_hint = "Ball re-locked. Hold ball still for 1.0 s to arm..."
             else:
-                self.status_hint = f"Ball locked ({self.ball_tracker.tracker_mode}). Press [SPACE] to arm."
+                self.status_hint = (
+                    f"Ball locked ({self.ball_tracker.tracker_mode}). "
+                    "Approach direction is inferred from its first confirmed movement; press [SPACE] to arm."
+                )
 
     def on_key(self, key: int, frame: Optional["np.ndarray"], timestamp: float) -> None:
         key_char = chr(key).lower() if 0 <= key < 128 else ""
@@ -2299,6 +2590,7 @@ class KickStateMachine:
             self._ball_drag_start = None
             self._ball_drag_curr = None
             self._last_real_pt = None
+            self._last_real_radius = None
             self._kick_trigger.reset()
             self.state = self.STATE_SETUP_GOAL
             self.status_hint = "Drag a box around post/cone 1, then post/cone 2"
@@ -2306,6 +2598,7 @@ class KickStateMachine:
             self.ball_tracker = BallTracker()
             self._last_sample = None
             self._last_real_pt = None
+            self._last_real_radius = None
             self.result_record = None
             self._result_base_frame = None
             self._kick_pose = None
@@ -2348,13 +2641,14 @@ class KickStateMachine:
                         last = self.ball_tracker.samples[-1]
                         self._last_sample = last
                         self.goal_detector.rescale_if_needed(frame.shape[1], frame.shape[0])
-                        self.goal_detector.set_kicker_side_from_point((last.x, last.y))
+                        self.goal_detector.set_kicker_side_from_point((last.x, last.y), last.radius)
                 self._kick_trigger.reset()
                 self._kick_start = None
                 self._kick_pose = None
                 self._kick_speeds_px_s = []
                 self._kick_trail = []
                 self._last_real_pt = None
+                self._last_real_radius = None
                 self.state = self.STATE_READY
                 self.status_hint = "Hold ball still for 1.0 s to arm..."
 
@@ -2518,13 +2812,16 @@ class KickStateMachine:
                     prev_pts.append(pt)
             self._kick_trail = prev_pts if prev_pts else ([(sample.x, sample.y)] if not sample.predicted else [])
             self._last_real_pt = (sample.x, sample.y) if not sample.predicted else (prev_pts[-1] if prev_pts else None)
+            self._last_real_radius = sample.radius if not sample.predicted else None
             self.status_hint = "TRACKING KICK..."
             if self.goal_detector is not None and not sample.predicted and len(prev_pts) >= 2:
+                previous = real_samples[-2] if len(real_samples) >= 2 else None
                 crossing = self.goal_detector.check_crossing(
                     prev_pts[-2],
                     prev_pts[-1],
                     sample.radius,
                     self.ball_tracker.initial_radius,
+                    radius_at_p1=previous.radius if previous is not None else self.ball_tracker.initial_radius,
                 )
                 if crossing is not None:
                     self._latch_result(frame, crossing, timestamp)
@@ -2549,12 +2846,15 @@ class KickStateMachine:
                         curr_real,
                         sample.radius,
                         self.ball_tracker.initial_radius,
+                        radius_at_p1=self._last_real_radius,
                     )
                     if crossing is not None:
                         self._last_real_pt = curr_real
+                        self._last_real_radius = sample.radius
                         self._latch_result(frame, crossing, timestamp)
                         return
                 self._last_real_pt = curr_real
+                self._last_real_radius = sample.radius
 
         if self.ball_tracker.is_lost:
             occ = self.goal_detector.check_timeout_or_occlusion(
@@ -2734,6 +3034,7 @@ def run_selftest() -> int:
         box2=(380.0, 260.0, 20.0, 180.0),
         frame_size=(1280, 720),
         goal_width_m=2.0,
+        legacy_image_mode=True,
     )
     detector.set_kicker_side_from_point((500.0, 620.0))
 
@@ -2831,7 +3132,13 @@ def run_selftest() -> int:
     )
 
     # 13. Quad goal model: near-left/centre/near-right placement, occlusion GOAL & frame rescaling
-    rescaled = GoalLineDetector((380.0, 260.0, 20.0, 180.0), (600.0, 280.0, 20.0, 160.0), frame_size=(1280, 720))
+    rescaled = GoalLineDetector(
+        (380.0, 260.0, 20.0, 180.0),
+        (600.0, 280.0, 20.0, 160.0),
+        frame_size=(1280, 720),
+        goal_width_m=2.0,
+        legacy_image_mode=True,
+    )
     rescaled.rescale_if_needed(640, 360)
     two_post_ok = (
         r_near_left is not None and r_near_left.verdict == "GOAL" and r_near_left.detail_label == "Left corner"
@@ -2969,8 +3276,44 @@ def parse_args() -> argparse.Namespace:
         "--goal-line-length",
         dest="goal_width",
         type=float,
-        default=CONFIG["DEFAULT_GOAL_WIDTH_M"],
-        help="Real distance in metres between the two posts (left post to right post; default: 2.0).",
+        default=None,
+        help="Measured real distance in metres between the two post centre-lines (required for live play).",
+    )
+    p.add_argument(
+        "--ball-diameter-m",
+        type=float,
+        default=None,
+        help="Measured ball diameter in metres (required for live play).",
+    )
+    p.add_argument(
+        "--camera-fx",
+        type=float,
+        default=None,
+        help="Calibrated horizontal focal length in pixels (required for live play).",
+    )
+    p.add_argument(
+        "--camera-fy",
+        type=float,
+        default=None,
+        help="Calibrated vertical focal length in pixels (required for live play).",
+    )
+    p.add_argument(
+        "--camera-cx",
+        type=float,
+        default=None,
+        help="Calibrated principal-point x coordinate in pixels (required for live play).",
+    )
+    p.add_argument(
+        "--camera-cy",
+        type=float,
+        default=None,
+        help="Calibrated principal-point y coordinate in pixels (required for live play).",
+    )
+    p.add_argument(
+        "--layout",
+        choices=("auto", "behind", "reversed"),
+        default="auto",
+        help="Booth orientation hint; auto infers the kicker side from the locked ball and its trajectory.",
     )
     p.add_argument(
         "--list-cameras",
@@ -2978,7 +3321,24 @@ def parse_args() -> argparse.Namespace:
         help=f"List working camera indices 0-{max_scan} and exit.",
     )
     p.add_argument("--selftest", action="store_true", help="Run built-in self-tests and exit.")
-    return p.parse_args()
+    args = p.parse_args()
+    if args.goal_width is not None and (not math.isfinite(args.goal_width) or args.goal_width <= 0.0):
+        p.error("--goal-width must be a finite value greater than zero.")
+    if args.ball_diameter_m is not None and (
+        not math.isfinite(args.ball_diameter_m) or args.ball_diameter_m <= 0.0
+    ):
+        p.error("--ball-diameter-m must be a finite value greater than zero.")
+    camera_values = (args.camera_fx, args.camera_fy, args.camera_cx, args.camera_cy)
+    if any(value is not None for value in camera_values):
+        if any(value is None for value in camera_values):
+            p.error("Supply all four camera intrinsics: --camera-fx, --camera-fy, --camera-cx, and --camera-cy.")
+        if (
+            not all(math.isfinite(value) for value in camera_values if value is not None)
+            or args.camera_fx <= 0.0
+            or args.camera_fy <= 0.0
+        ):
+            p.error("Camera intrinsics must be finite and focal lengths must be greater than zero.")
+    return args
 
 
 def _draw_low_fps_warning(display: "np.ndarray", fps: float) -> None:
@@ -3007,6 +3367,18 @@ def main() -> int:
     if args.list_cameras:
         list_available_cameras()
         return 0
+    if args.goal_width is None:
+        print("[Error] Live play requires --goal-width measured between the post centre-lines.")
+        return 2
+    if args.ball_diameter_m is None:
+        print("[Error] Live 3D goal decisions require the measured --ball-diameter-m.")
+        return 2
+    if args.camera_fx is None:
+        print(
+            "[Error] Live 3D goal decisions require calibrated camera intrinsics; "
+            "supply --camera-fx, --camera-fy, --camera-cx, and --camera-cy."
+        )
+        return 2
 
     camera_source = parse_camera_source(args.camera)
     pose_worker = None
@@ -3026,7 +3398,13 @@ def main() -> int:
 
     stream = CameraStream(camera_source)
     stream.start()
-    fsm = KickStateMachine(goal_width_m=args.goal_width, pose_worker=pose_worker)
+    fsm = KickStateMachine(
+        goal_width_m=args.goal_width,
+        pose_worker=pose_worker,
+        camera_intrinsics=(args.camera_fx, args.camera_fy, args.camera_cx, args.camera_cy),
+        ball_diameter_m=args.ball_diameter_m,
+        layout=args.layout,
+    )
     latest: List[Optional["np.ndarray"]] = [None]
     latest_ts: List[float] = [time.perf_counter()]
     ui_dirty: List[bool] = [True]
@@ -3110,6 +3488,21 @@ def main() -> int:
                 print(f"[Error] Live loop exception (recovering): {exc}")
                 traceback.print_exc()
                 fsm.recover_from_error()
+                if "frame" in locals() and frame is not None:
+                    error_display = frame.copy()
+                    _draw_centered_box_text(
+                        error_display,
+                        f"FRAME ERROR - {str(exc)[:120]}",
+                        int(error_display.shape[0] * 0.18),
+                        0.8,
+                        (60, 70, 255),
+                        2,
+                    )
+                    last_display = error_display
+                    try:
+                        cv2.imshow(win, error_display)
+                    except Exception as display_exc:
+                        print(f"[Error] Could not render recovery frame: {display_exc}")
                 ui_dirty[0] = True
                 time.sleep(0.02)
     except KeyboardInterrupt:
